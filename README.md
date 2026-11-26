@@ -21,6 +21,11 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 Each notebook has its monitoring profile (`monitoring.yaml`), the Prometheus queries of its experiments
 (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
 
+The guides of `docs/guide/` explain what the notebooks measure and check, and the notebooks link to them: the CSI
+([CSI guide](docs/guide/csi.md)) and the F1 handover ([procedure](docs/guide/handover-procedure.rst), how
+[OAI](docs/guide/handover-oai.rst) and [OCUDU](docs/guide/handover-ocudu.rst) implement and log it, the
+[handover report](docs/guide/handover.md) of NADOR and [how the notebooks trigger it](docs/guide/handover-trigger.rst)).
+
 ## Installation
 
 Python 3.12 or later (not a conda Python on macOS), in a virtual environment at the root of this repository, which
@@ -32,9 +37,9 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install -e ".[dev,notebooks]"
 ```
 
-The first cell of each notebook installs this repository (with `nador==1.1.1`) and then IFRAN: the `fhi72` branch
-for the Benetel notebooks (O-RAN 7.2 node setup and RU configuration, not yet in an IFRAN release), `main` for the
-AW2S ones. Restart the kernel after it.
+The first cell of each notebook installs this repository (with `nador==1.1.1`) and then IFRAN: the `develop` branch
+for the Benetel notebooks (UE configure, kubelet parameters, miscellaneous data in the rendered files, not yet in an
+IFRAN release), `main` for the AW2S ones. Restart the kernel after it.
 
 Next to the notebooks or at the root of this repository, a `.env` file (never committed) holds the R2Lab credentials:
 
@@ -49,7 +54,8 @@ The SLICES CLI must be logged in (`slices auth login`), and the POS nodes (sopno
 ## What `r2lab_experiments` provides, until IFRAN has it
 
 - `OAI_CHARTS`: the OAI charts of IFRAN's `fhi72` branch with the NADOR monitoring additions (metrics-parser
-  sidecar reading the 2026.w46 UE header, CSI file on a hostPath, CSI flush thread out of the L1 thread pool).
+  sidecar reading the 2026.w46 UE header, CSI file on a hostPath, CSI flush thread out of the L1 thread pool). On an
+  O-RAN 7.2 node, their values set the radio `fhi72`, the SR-IOV VFs and the 1G hugepages from `miscellaneous`.
 - `OCUDU_CHARTS`: the OCUDU gNB and DU charts with the O-RAN 7.2 fronthaul (SR-IOV VF, 1G hugepages, VF and CPU
   placeholders replaced at start), and their templates: CSI logger SRS, and with `ru_ofh` no `ru_sdr` section, a
   DPDK `hal` section and the SSB power (-28 dBm).
@@ -60,9 +66,25 @@ The SLICES CLI must be logged in (`slices auth login`), and the POS nodes (sopno
   telnet server, port 9091, whole answer read before closing; OCUDU: `trigger_handover` on its remote control
   server), then reports it with NADOR's `HandoverWatch` and pings from the UE.
 
-- `ansible/`: the Ansible collections of the notebooks (`requirements.yaml`), and the `ptp` playbook and role
-  (linuxptp built from source, `ptp4l` slave and `phc2sys` on the RAN nodes listed in `miscellaneous.ptp`), run with
-  `MiscellaneousManagement.run_playbook` until IFRAN supports PTP (ifran-project/ifran#9).
+- `ansible/`: the Ansible collections of the notebooks (`requirements.yaml`) and their playbooks, run with
+  `MiscellaneousManagement.run_playbook` and the `miscellaneous` entries of `r2lab_experiments.fhi72`:
+  - `fhi72`: O-RAN 7.2 setup of the `du_nodes` (NIC, VFs, IRQs, CPUs, sysctl, SR-IOV device plugin, PTP), roles of
+    Ziyad Mabrouk's benetel_example (963744a), with the linuxptp build always run;
+  - `benetel`: Benetel RU configuration over SSH, through the RAN node of each RU (jumphost), with raw commands (the
+    RUs have no Python), then reboot and wait for the radio initialization: playbook and roles of the IFRAN Benetel
+    example (ifran-project/ifran#29, 3cedf64).
+
+## Documentation
+
+Read the Docs builds this README, the guides and the notebooks as pages (`.readthedocs.yaml`). The guides are taken
+from the documentation of the NADOR release in use by `docs/nador_guides.py` (run it again when the NADOR requirement
+changes). To build the pages locally, from the root of the repository:
+
+```bash
+.venv/bin/python -m pip install -r docs/requirements.txt
+PATH=.venv/bin:$PATH sh docs/convert.sh
+.venv/bin/python -m sphinx -W -b html docs docs/_build/html
+```
 
 ## Results
 
