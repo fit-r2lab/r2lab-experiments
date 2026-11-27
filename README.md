@@ -2,7 +2,8 @@
 
 Notebooks that deploy a 5G network on [R2Lab](https://r2lab.inria.fr) and the SophiaNode servers with
 [IFRAN](https://github.com/ifran-project/ifran), monitor it with [NADOR](https://github.com/ifran-project/nador)
-(metrics, logs, CSI) and run experiments on it: iperf traffic, F1 handovers between two DUs.
+(metrics, logs, CSI) and run experiments on it: iperf traffic, F1 handovers between two DUs, controlled radio
+interference.
 
 NADOR is used as published (`nador==1.1.1`), without changes. What the notebooks need and neither tool provides yet
 is in the `r2lab_experiments` package of this repository, and goes away once IFRAN has it.
@@ -17,9 +18,26 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-2du` | OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 ↔ du02 |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
+| `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
+| `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
+| `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 
 Each notebook has its monitoring profile (`monitoring.yaml`), the Prometheus queries of its experiments
 (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
+
+Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
+playbook of this repository: provisioning of the nodes, RUs and UEs; Kubernetes; core (and RIC) with the RAN node
+setup (`fhi72` for Benetel, 5g_ansible `tuning` for AW2S); RAN; monitoring and UE connection. Stages that do not depend
+on each other run at the same time (`asyncio.gather`): the RU and UE configuration during Kubernetes, the RAN node
+setup during the core deployment. The "How the deployment runs" cell of each notebook gives its stages.
+
+The `-interference` notebooks deploy the same network as their base notebook, then run the interference scenario of
+5g_ansible: during an iperf transfer of one UE, a USRP emits noise in the band of the cell, between a baseline and a
+recovery section, and a fit node can show the spectrum. The noise generator is the R2Lab N320 or N300, driven by a
+POS server that the notebook adds to the deployment (`sopnode-f1` with Benetel, `sopnode-f2` with AW2S) for noise of
+tens of MHz, or the USRP of a fit node (B210 on fit02, B205mini on fit08) for narrower noise. The notebooks explain the
+configuration (USRP, frequency, width, gain, waveform), and analyze the run with Grafana (annotations of the
+interference windows), the RAN metrics per section and the CSI per resource block.
 
 The guides of `docs/guide/` explain what the notebooks measure and check, and the notebooks link to them: the CSI
 ([CSI guide](docs/guide/csi.md)) and the F1 handover ([procedure](docs/guide/handover-procedure.rst), how
@@ -69,13 +87,20 @@ the UEs and frees the POS nodes.
   telnet server, port 9091, whole answer read before closing; OCUDU: `trigger_handover` on its remote control
   server), then reports it with NADOR's `HandoverWatch` and pings from the UE.
 
+- `r2lab_experiments.interference`: the USRPs of the interference scenario, which IFRAN does not drive (`rhubarbe`
+  on the R2Lab gateway for the N320/N300 power and the fit nodes, `uhd_siggen` noise generator on the noise server or
+  the fit node, `uhd_rx_cfile` spectrum snapshots or `uhd_fft` in VNC), and the analysis of the run artifacts
+  (sections, Prometheus means, CSI power per RB, Grafana annotations).
+
 - `ansible/`: the Ansible collections of the notebooks (`requirements.yaml`) and their playbooks, run with
   `MiscellaneousManagement.run_playbook` and the `miscellaneous` entries of `r2lab_experiments.fhi72`:
   - `fhi72`: O-RAN 7.2 setup of the `du_nodes` (NIC, VFs, IRQs, CPUs, sysctl, SR-IOV device plugin, PTP), roles of
     Ziyad Mabrouk's benetel_example (963744a), with the linuxptp build always run;
   - `benetel`: Benetel RU configuration over SSH, through the RAN node of each RU (jumphost), with raw commands (the
     RUs have no Python), then reboot and wait for the radio initialization: playbook and roles of the IFRAN Benetel
-    example (ifran-project/ifran#29, 3cedf64).
+    example (ifran-project/ifran#29, 3cedf64);
+  - `usrp_noise`: noise server of the interference notebooks, R2Lab netplan then UHD 4.7 and GNU Radio built from
+    source (`uhd_gnuradio` role, from the 5g_ansible `setup/uhd-gnuradio` role).
 
 ## Documentation
 
