@@ -57,9 +57,9 @@ python3.12 -m venv .venv
 .venv/bin/python -m pip install -e ".[dev,notebooks]"
 ```
 
-The first cell of each notebook installs this repository (with `nador==1.1.1`) and then IFRAN: the `develop` branch
-for every notebook (UE configure, kubelet parameters, miscellaneous data in the rendered files, not yet in an IFRAN
-release). Restart the kernel after it.
+The first cell of each notebook installs this repository (with `nador==1.1.1`) and then IFRAN 0.0.7 from PyPI for
+every notebook (UE configure, kubelet parameters, miscellaneous data in the rendered files), over the `ifran==0.0.6`
+that NADOR 1.1.1 requires. Restart the kernel after it.
 
 Next to the notebooks or at the root of this repository, a `.env` file (never committed) holds the R2Lab credentials:
 
