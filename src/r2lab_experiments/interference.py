@@ -199,10 +199,19 @@ def node_inventory(manager, node: str, group: str = "noise_nodes") -> str:
 
 
 async def power_n3xx(slice_name: str, usrp: str, *, on: bool) -> str:
-    """Power an R2Lab N300/N320 on or off (its PDU outlet, through the R2Lab gateway)."""
+    """
+    Power an R2Lab N300/N320 on or off (its PDU outlet, through the R2Lab gateway). ``rhubarbe pdu off`` exits with
+    code 1 after it turned the outlet off: the state it prints (``(n320): OFF``) tells the outcome, not the exit code.
+    """
     if usrp not in N3XX_USRPS:
         raise ValueError(f"usrp must be one of {list(N3XX_USRPS)}")
-    return await _run(gateway_command(slice_name, f"rhubarbe pdu {'on' if on else 'off'} {usrp}"), 120)
+    state = "ON" if on else "OFF"
+    try:
+        return await _run(gateway_command(slice_name, f"rhubarbe pdu {state.lower()} {usrp}"), 120)
+    except RuntimeError as exc:
+        if f"({usrp}): {state}" in str(exc):
+            return str(exc).split("\n", 1)[-1]
+        raise
 
 
 async def restart_n3xx(slice_name: str, usrp: str, *, off_seconds: float = 20) -> str:

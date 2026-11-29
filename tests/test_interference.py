@@ -219,6 +219,19 @@ def test_noise_on_a_server_runs_through_its_ssh(monkeypatch, tmp_path):
     assert "--args product=n320,serial=31B3A77" in remote[2] and remote[2].endswith(" -v")
 
 
+def test_power_n3xx_off_exits_1(monkeypatch):
+    """rhubarbe pdu off exits with code 1 once the outlet is off (2026-11-29): the printed state decides."""
+    output = "Doing a soft TURN OFF on device n320\npdu2 chain-0@outlet-2 (n320): OFF\n"
+
+    async def fake_run(args, timeout):
+        raise RuntimeError(f"exit code 1: {args[-1]}\n{output}")
+
+    monkeypatch.setattr(interference, "_run", fake_run)
+    assert asyncio.run(interference.power_n3xx("s", "n320", on=False)) == output
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        asyncio.run(interference.power_n3xx("s", "n320", on=True))
+
+
 def test_power_n3xx_and_wait_usrp(monkeypatch):
     calls = []
 
