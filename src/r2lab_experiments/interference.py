@@ -436,6 +436,26 @@ class LiveSpectrum:
         await _run(fit_command(self.slice_name, self.fit_number, "tigervncserver -kill :1 || true"), 60)
 
 
+def emission_bands(waveform: str, freq: float, rate: float, waveform_freq: float = 0.0) -> list[tuple[float, float]]:
+    """
+    Frequencies (low, high), in Hz, where ``uhd_siggen`` puts its energy (GNU Radio ``uhd_siggen_base.py``): the
+    noises (``gaussian``, ``uniform``) cover the sample rate around ``freq``; ``sine`` is one tone at
+    ``freq + waveform_freq``, ``const`` one at ``freq``, ``2tone`` two at ``freq ± waveform_freq`` (second tone by
+    default at ``-waveform_freq``); ``sweep`` covers ``freq ± waveform_freq / 2``. A tone has low = high.
+    """
+    if waveform in ("gaussian", "uniform"):
+        return [(freq - rate / 2, freq + rate / 2)]
+    if waveform == "sweep":
+        return [(freq - abs(waveform_freq) / 2, freq + abs(waveform_freq) / 2)]
+    if waveform == "const":
+        return [(freq, freq)]
+    if waveform == "sine":
+        return [(freq + waveform_freq, freq + waveform_freq)]
+    if waveform == "2tone":
+        return [(freq + waveform_freq, freq + waveform_freq), (freq - waveform_freq, freq - waveform_freq)]
+    raise ValueError(f"unknown uhd_siggen waveform {waveform!r}")
+
+
 @dataclass(frozen=True)
 class FrequencyPlan:
     """Carrier of the cell and the resource block (RB) grid, to place the interference and read the CSI per RB."""
@@ -468,6 +488,15 @@ class FrequencyPlan:
     @property
     def center_hz(self) -> float:
         return (self.low_hz + self.high_hz) / 2
+
+    def band_rbs(self, bands: Iterable[tuple[float, float]]) -> list[int]:
+        """RBs of the carrier that the bands (low, high Hz; a tone has low = high) overlap."""
+        rbs: set[int] = set()
+        for low, high in bands:
+            found = self.rbs((low + high) / 2, high - low)
+            if found:
+                rbs.update(range(found[0], found[1] + 1))
+        return sorted(rbs)
 
     def rb_range_hz(self, first: int, last: int) -> tuple[float, float]:
         """Lower edge of RB first and upper edge of RB last."""
@@ -515,6 +544,13 @@ def section_windows(run_directory: str | Path) -> dict[str, tuple[float, float]]
     }
 
 
+def _series_name(row: dict[str, str]) -> str:
+    """Name of an exported Prometheus series: query, metric name and its rnti/ue_name/imsi labels when present."""
+    metric = json.loads(row.get("metric_json") or "{}")
+    label = ",".join(f"{k}={metric[k]}" for k in ("rnti", "ue_name", "imsi") if metric.get(k))
+    return f"{row['query_name']}:{metric.get('__name__', '')}" + (f"{{{label}}}" if label else "")
+
+
 def prometheus_section_means(
     run_directory: str | Path, query_names: Iterable[str] | None = None, *, metric_filter: str = ""
 ) -> dict[str, dict[str, float]]:
@@ -531,9 +567,7 @@ def prometheus_section_means(
         for row in csv.DictReader(fp):
             if names is not None and row["query_name"] not in names:
                 continue
-            metric = json.loads(row.get("metric_json") or "{}")
-            label = ",".join(f"{k}={metric[k]}" for k in ("rnti", "ue_name", "imsi") if metric.get(k))
-            series = f"{row['query_name']}:{metric.get('__name__', '')}" + (f"{{{label}}}" if label else "")
+            series = _series_name(row)
             if words and not any(w in series.lower() for w in words):
                 continue
             try:
@@ -544,6 +578,83 @@ def prometheus_section_means(
                 if start <= t <= end:
                     sums.setdefault(series, {}).setdefault(section, []).append(value)
     return {s: {sec: sum(v) / len(v) for sec, v in per.items() if v} for s, per in sorted(sums.items())}
+
+
+def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
+    """
+    Series whose name contains pattern (case ignored), for one UE: with rnti, a series of another RNTI is left out
+    (series without rnti label, such as the cell I0, are kept).
+    """
+    found = []
+    for name in names:
+        if pattern.lower() not in name.lower():
+            continue
+        if rnti and "rnti=" in name and f"rnti={rnti}" not in name:
+            continue
+        found.append(name)
+    return sorted(found)
+
+
+def prometheus_series(
+    run_directory: str | Path, pattern: str, rnti: str | None = None
+) -> dict[str, tuple[list[float], list[float]]]:
+    """Time series of the exported Prometheus series selected as in ``select_series``: {series: (epochs, values)}."""
+    points: dict[str, list[tuple[float, float]]] = {}
+    with (Path(run_directory) / "prometheus_timeseries.csv").open(newline="") as fp:
+        for row in csv.DictReader(fp):
+            name = _series_name(row)
+            if not select_series([name], pattern, rnti):
+                continue
+            try:
+                points.setdefault(name, []).append((float(row["timestamp"]), float(row["value"])))
+            except ValueError:
+                continue
+    series = {}
+    for name, values in sorted(points.items()):
+        values.sort()
+        series[name] = ([t for t, _ in values], [v for _, v in values])
+    return series
+
+
+def section_throughput(report: dict[str, Any], windows: dict[str, tuple[float, float]]) -> dict[str, float]:
+    """Mean iperf throughput (Mbit/s) in each section, from the per-second intervals of an iperf3 report."""
+    times, mbps = iperf_intervals(report)
+    means = {}
+    for section, (start, end) in windows.items():
+        values = [v for t, v in zip(times, mbps) if start < t <= end]
+        if values:
+            means[section] = sum(values) / len(values)
+    return means
+
+
+def hit_summary(hits: list[tuple[int, int]], emission_rbs: Iterable[int], *, edge_rbs: int = 0) -> dict[str, Any]:
+    """
+    RBs hit (ranges of ``impacted_rbs``) against the RBs of the emission: how many of the emitted RBs are hit, and how
+    many RBs are hit out of the emission (another cause, or energy of the generator out of its band). The RBs within
+    edge_rbs of the emission are counted apart: the smoothing and the noise estimate (neighbour RBs) spread the
+    effect of the emission over them.
+    """
+    emitted = set(emission_rbs)
+    hit = {rb for first, last in hits for rb in range(first, last + 1)}
+    edges = {rb + offset for rb in emitted for offset in range(-edge_rbs, edge_rbs + 1)} - emitted
+    return {
+        "emitted_rbs": len(emitted),
+        "hit_in_emission": len(hit & emitted),
+        "hit_at_emission_edges": len(hit & edges),
+        "hit_out_of_emission": len(hit - emitted - edges),
+        "fraction_of_emission_hit": len(hit & emitted) / len(emitted) if emitted else None,
+        "ranges": [list(r) for r in hits],
+    }
+
+
+def load_impacts(results_directory: str | Path) -> list[dict[str, Any]]:
+    """The ``impact.json`` summaries of the runs of a results directory (saved by the analysis), oldest first."""
+    impacts = []
+    for path in sorted(Path(results_directory).glob("*/impact.json")):
+        impact = json.loads(path.read_text())
+        impact["run"] = path.parent.name
+        impacts.append(impact)
+    return impacts
 
 
 def iperf_intervals(report: dict[str, Any]) -> tuple[list[float], list[float]]:
@@ -714,13 +825,31 @@ def snr_change(
     is averaged over smooth_rbs neighbour RBs, as the SNR of a single RB fluctuates by 1 to 2 dB.
     """
     rbs = sorted(set(baseline) & set(interference) & set(recovery))
-    raw = {rb: interference[rb] - min(baseline[rb], recovery[rb]) for rb in rbs}
+    return _smooth({rb: interference[rb] - min(baseline[rb], recovery[rb]) for rb in rbs}, smooth_rbs)
+
+
+def _smooth(values: dict[int, float], smooth_rbs: int) -> dict[int, float]:
+    """Average of each RB over the smooth_rbs RBs around it (those present)."""
     half = smooth_rbs // 2
     smoothed = {}
-    for rb in rbs:
-        around = [raw[i] for i in range(rb - half, rb + half + 1) if i in raw]
+    for rb in values:
+        around = [values[i] for i in range(rb - half, rb + half + 1) if i in values]
         smoothed[rb] = sum(around) / len(around)
     return smoothed
+
+
+def snr_fluctuation_db(baseline: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5) -> float:
+    """
+    Fluctuation (dB) of the SNR per RB between two sections without emission, the baseline and the recovery, averaged
+    over smooth_rbs RBs as in ``snr_change``: the standard deviation of their difference, its mean (a drift of the
+    channel or of the UE power) removed. Below about three times this value, a change is not told from chance.
+    """
+    rbs = sorted(set(baseline) & set(recovery))
+    values = list(_smooth({rb: baseline[rb] - recovery[rb] for rb in rbs}, smooth_rbs).values())
+    if len(values) < 2:
+        return 0.0
+    mean = sum(values) / len(values)
+    return math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1))
 
 
 def impacted_rbs(change: dict[int, float], *, margin_db: float = 2.0, max_gap: int = 2) -> list[tuple[int, int]]:

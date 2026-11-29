@@ -36,8 +36,10 @@ The `-interference` notebooks deploy the same network as their base notebook, th
 recovery section, and a fit node can show the spectrum. The noise generator is the R2Lab N320 or N300, driven by a
 POS server that the notebook adds to the deployment (`sopnode-f1` with Benetel, `sopnode-f2` with AW2S) for noise of
 tens of MHz, or the USRP of a fit node (B210 on fit02, B205mini on fit08) for narrower noise. The notebooks explain the
-configuration (USRP, frequency, width, gain, waveform), and analyze the run with Grafana (annotations of the
-interference windows), the RAN metrics per section and the CSI per resource block.
+configuration (USRP, frequency, width, gain, waveform), and analyze the run whatever the settings: impact summary of
+the iperf UE (throughput, MCS, BLER, CQI, power headroom, I0 per section), time series around the emission, Grafana
+annotations, RAN metrics per section, SNR per resource block from the CSI (RBs hit against the RBs emitted), spectrum
+of the whole carrier, and the comparison of the runs of `results/` with their settings.
 
 The guides of `docs/guide/` explain what the notebooks measure and check, and the notebooks link to them: the CSI
 ([CSI guide](docs/guide/csi.md)) and the F1 handover ([procedure](docs/guide/handover-procedure.rst), how
@@ -90,7 +92,8 @@ the UEs and frees the POS nodes.
 - `r2lab_experiments.interference`: the USRPs of the interference scenario, which IFRAN does not drive (`rhubarbe`
   on the R2Lab gateway for the N320/N300 power and the fit nodes, `uhd_siggen` noise generator on the noise server or
   the fit node, `uhd_rx_cfile` spectrum snapshots or `uhd_fft` in VNC), and the analysis of the run artifacts
-  (sections, Prometheus means, CSI power per RB, Grafana annotations).
+  (sections, Prometheus means and time series, iperf throughput per section, emission bands of each waveform, SNR
+  per RB from the CSI and RBs hit, run summaries, Grafana annotations).
 
 - `r2lab_experiments.ue.connect_ues`: connects the COTS UEs and waits for the PDU session of each one in the log of
   the Open5GS SMF, then disconnects and connects again a UE without session. The R2Lab radio API accepts a connect

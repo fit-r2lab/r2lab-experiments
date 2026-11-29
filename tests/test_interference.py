@@ -379,3 +379,77 @@ def test_rb_range_hz():
     plan = interference.FrequencyPlan(point_a_arfcn=626772, n_rb=273)
     low, high = plan.rb_range_hz(6, 9)
     assert low / 1e6 == pytest.approx(3401.58 + 6 * 0.36) and high - low == pytest.approx(4 * 360e3)
+
+
+def test_emission_bands_follow_uhd_siggen():
+    f, r = 3450e6, 40e6
+    assert interference.emission_bands("gaussian", f, r) == [(3430e6, 3470e6)]
+    assert interference.emission_bands("uniform", f, r) == [(3430e6, 3470e6)]
+    assert interference.emission_bands("sine", f, r, 1e6) == [(3451e6, 3451e6)]
+    assert interference.emission_bands("const", f, r, 1e6) == [(f, f)]
+    assert interference.emission_bands("2tone", f, r, 2e6) == [(3452e6, 3452e6), (3448e6, 3448e6)]
+    assert interference.emission_bands("sweep", f, r, 10e6) == [(3445e6, 3455e6)]
+    with pytest.raises(ValueError):
+        interference.emission_bands("square", f, r)
+
+
+def test_band_rbs_of_noise_and_tones():
+    plan = interference.FrequencyPlan(point_a_arfcn=626772, n_rb=273)
+    noise = plan.band_rbs(interference.emission_bands("gaussian", 3477.5e6, 40.96e6))
+    assert (noise[0], noise[-1]) == plan.rbs(3477.5e6, 40.96e6) and len(noise) == noise[-1] - noise[0] + 1
+    tones = plan.band_rbs(interference.emission_bands("2tone", 3450.72e6, 1e6, 3.6e6))
+    assert len(tones) == 2 and tones[1] - tones[0] == 20  # 7.2 MHz apart: 20 RBs of 360 kHz
+    assert plan.band_rbs(interference.emission_bands("gaussian", 3530e6, 15e6)) == []  # outside the carrier
+
+
+def test_select_series_for_one_ue():
+    names = [
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}",
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=224b}",
+        "ran_i0_noise_offset_db:oai_gnb_l1_i0_noise_offset_db",
+    ]
+    assert interference.select_series(names, "UL_MCS", "c6f9") == ["ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}"]
+    assert len(interference.select_series(names, "ul_mcs")) == 2
+    assert interference.select_series(names, "i0_noise", "c6f9") == [names[2]]  # a cell series is kept
+
+
+def test_prometheus_series_and_section_throughput(tmp_path):
+    with (tmp_path / "prometheus_timeseries.csv").open("w") as fp:
+        fp.write("query_name,metric_json,timestamp,value\n")
+        for t, v in ((20, 5.0), (10, 9.0)):
+            metric = json.dumps({"__name__": "oai_gnb_mac_ul_mcs", "rnti": "c6f9"}).replace('"', '""')
+            fp.write(f'ran_ul_mcs,"{metric}",{t},{v}\n')
+    series = interference.prometheus_series(tmp_path, "ul_mcs", "c6f9")
+    assert series == {"ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}": ([10.0, 20.0], [9.0, 5.0])}
+    report = {
+        "start": {"timestamp": {"timesecs": 100}},
+        "intervals": [{"sum": {"end": e, "bits_per_second": 1e6 * e}} for e in range(1, 7)],
+    }
+    assert interference.section_throughput(report, {"a": (100, 103), "b": (103, 106), "c": (200, 210)}) == {
+        "a": 2.0,
+        "b": 5.0,
+    }
+
+
+def test_hit_summary_and_load_impacts(tmp_path):
+    summary = interference.hit_summary([(5, 9), (20, 24)], range(20, 30))
+    assert summary["hit_in_emission"] == 5 and summary["hit_out_of_emission"] == 5
+    edges = interference.hit_summary([(5, 9), (18, 31)], range(20, 30), edge_rbs=2)
+    assert (edges["hit_in_emission"], edges["hit_at_emission_edges"], edges["hit_out_of_emission"]) == (10, 4, 5)
+    assert summary["fraction_of_emission_hit"] == 0.5 and summary["ranges"] == [[5, 9], [20, 24]]
+    assert interference.hit_summary([], [])["fraction_of_emission_hit"] is None
+    for run, gain in (("interference-b", 70), ("interference-a", 60)):
+        (tmp_path / run).mkdir()
+        (tmp_path / run / "impact.json").write_text(json.dumps({"parameters": {"gain": gain}}))
+    assert [(i["run"], i["parameters"]["gain"]) for i in interference.load_impacts(tmp_path)] == [
+        ("interference-a", 60),
+        ("interference-b", 70),
+    ]
+
+
+def test_snr_fluctuation_ignores_the_drift():
+    baseline = {rb: 12.0 + (0.5 if rb % 2 else -0.5) for rb in range(40)}
+    recovery = {rb: 14.0 for rb in range(40)}  # 2 dB of drift: removed
+    assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=1) == pytest.approx(0.506, abs=0.01)
+    assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=5) < 0.15  # the averaging lowers it
+    assert interference.snr_fluctuation_db({1: 1.0}, {1: 2.0}) == 0.0
