@@ -458,6 +458,9 @@ def test_select_series_for_one_ue():
     assert interference.select_series(names, "UL_MCS", "c6f9") == ["ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}"]
     assert len(interference.select_series(names, "ul_mcs")) == 2
     assert interference.select_series(names, "i0_noise", "c6f9") == [names[2]]  # a cell series is kept
+    # an RNTI that begins another one (decimal labels of srsRAN) selects its own series only
+    decimal = ["derived:ue_ul_bler{rnti=1792}", "derived:ue_ul_bler{rnti=17927}"]
+    assert interference.select_series(decimal, "ul_bler", "1792") == [decimal[0]]
 
 
 def test_prometheus_series_and_section_throughput(tmp_path):

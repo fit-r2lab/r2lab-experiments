@@ -681,7 +681,7 @@ def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -
     for name in names:
         if pattern.lower() not in name.lower():
             continue
-        if rnti and "rnti=" in name and f"rnti={rnti}" not in name:
+        if rnti and "rnti=" in name and not re.search(rf"rnti={re.escape(rnti)}[,}}]", name):
             continue
         found.append(name)
     return sorted(found)
