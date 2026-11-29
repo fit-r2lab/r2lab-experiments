@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import json
+import math
 import subprocess
 import sys
 import threading
@@ -271,3 +272,223 @@ def test_node_inventory_lists_a_node_without_role():
     inventory = interference.node_inventory(manager, "sopnode-f1")
     assert inventory.startswith("[noise_nodes]\nsopnode-f1 ansible_host=172.28.2.76 ")
     assert "ansible_user=root" in inventory
+
+
+CSI_HEADER = (
+    '# { "granularity": "rb", "format_version": "3.1", "columns": [ "frame", "slot", "rnti", "ant_rx", "port_tx", '
+    '"rb", "real", "imag" ] }\nframe,slot,rnti,ant_rx,port_tx,rb,real,imag\n# TIMESTAMP: 2026-11-28 20:01:18\n'
+)
+
+
+def test_csi_rb_stats_per_ue_without_empty_rbs(tmp_path):
+    rows = [
+        "164,4,0xc6f9,0,0,0,100,0",  # iperf UE, RB 0: 40 dB
+        "164,4,0xc6f9,1,0,0,100,0",
+        "164,4,0xc6f9,0,0,1,1000,0",  # RB 1: 60 and 40 dB
+        "164,4,0xc6f9,1,0,1,100,0",
+        "164,4,0xc6f9,0,0,2,0,0",  # RB 2 without SRS: left out, not -200 dB
+        "164,4,0x224b,0,0,0,10,0",  # another UE
+    ]
+    path = tmp_path / "csi_per_rb.csv.gz"
+    with gzip.open(path, "wt") as fp:
+        fp.write(CSI_HEADER + "\n".join(rows) + "\n")
+    rbs, mean_db, std_db, used = interference.csi_rb_stats(path, "c6f9")
+    assert rbs == [0, 1] and used == 4
+    assert mean_db[0] == pytest.approx(40) and std_db[0] == pytest.approx(0)
+    assert mean_db[1] == pytest.approx(10 * math.log10((1e6 + 1e4) / 2)) and std_db[1] == pytest.approx(10)
+    assert interference.csi_rb_stats(path, "0x224b")[3] == 1
+    assert interference.csi_rb_stats(path)[3] == 5  # all UEs
+
+
+def test_traffic_rnti():
+    means = {
+        "ran_ul_goodput_mbps:oai_gnb_mac_ul_goodput_mbps{rnti=224b}": {"uplink_baseline": 0.21},
+        "ran_ul_goodput_mbps:oai_gnb_mac_ul_goodput_mbps{rnti=c6f9}": {"uplink_baseline": 129.69},
+        "ran_dl_goodput_mbps:oai_gnb_mac_dl_goodput_mbps{rnti=c6f9}": {"downlink_baseline": 203.65},
+        "ran_dl_goodput_mbps:oai_gnb_mac_dl_goodput_mbps{rnti=5ba7}": {"downlink_baseline": 0.0},
+        "ran_cqi:oai_gnb_mac_cqi{rnti=9ca3}": {"uplink_baseline": 500.0},
+    }
+    assert interference.traffic_rnti(means, "uplink") == "c6f9"
+    assert interference.traffic_rnti(means, "downlink") == "c6f9"
+    assert (
+        interference.traffic_rnti({"slice_throughput_bps:slice_throughput": {"uplink_baseline": 1.0}}, "uplink") is None
+    )
+
+
+def _csi_file(path, snr_db_per_rb, *, occasions=200, gains=(1.0,), rnti="0xc6f9", other=None, seed=3):
+    """CSI cut of a smooth channel (slow phase rotation across RBs) with complex noise of a given SNR per RB."""
+    import random
+
+    rng = random.Random(seed)
+    lines = [CSI_HEADER.rstrip("\n")]
+    for occasion in range(occasions):
+        gain = gains[occasion % len(gains)]
+        for ue in [rnti] + ([other] if other else []):
+            for antenna in range(2):
+                for rb, snr_db in enumerate(snr_db_per_rb):
+                    h = 1000 * gain * complex(math.cos(0.02 * rb + antenna), math.sin(0.02 * rb + antenna))
+                    sigma = abs(h) / math.sqrt(2 * 10 ** (snr_db / 10))
+                    value = h + complex(rng.gauss(0, sigma), rng.gauss(0, sigma))
+                    lines.append(f"{occasion},0,{ue},{antenna},0,{rb},{value.real:.1f},{value.imag:.1f}")
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+
+
+def test_csi_rb_snr_recovers_the_snr_of_each_rb(tmp_path):
+    profile = [15.0] * 20 + [5.0] * 20 + [15.0] * 20
+    path = tmp_path / "csi.csv.gz"
+    _csi_file(path, profile, other="0x224b")
+    rbs, snr, used = interference.csi_rb_snr(path, "c6f9")
+    assert rbs == list(range(1, 59))  # edges left out
+    assert used == 200 * 2 * 58
+    by_rb = dict(zip(rbs, snr))
+    assert all(abs(by_rb[rb] - 15) < 1 for rb in range(2, 18))
+    assert all(abs(by_rb[rb] - 5) < 1 for rb in range(22, 38))  # E|Ĥ|² minus the noise: no bias at low SNR
+
+
+def test_csi_rb_snr_ignores_the_power_of_each_occasion(tmp_path):
+    flat, scaled = tmp_path / "flat.csv.gz", tmp_path / "scaled.csv.gz"
+    _csi_file(flat, [10.0] * 30)
+    _csi_file(scaled, [10.0] * 30, gains=(1.0, 3.0, 0.3))  # UE power control: |H|² moves by ±10 dB
+    flat_snr, scaled_snr = interference.csi_rb_snr(flat)[1], interference.csi_rb_snr(scaled)[1]
+    assert sum(scaled_snr) / len(scaled_snr) == pytest.approx(10, abs=0.3)
+    assert sum(flat_snr) / len(flat_snr) == pytest.approx(10, abs=0.3)
+    assert scaled_snr == pytest.approx(flat_snr, abs=1)
+
+
+def test_snr_change_against_both_references():
+    baseline = {rb: 12.0 for rb in range(10)}
+    recovery = {rb: 14.0 for rb in range(10)}
+    interference_snr = {rb: 11.0 for rb in range(10)} | {3: 8.0, 4: 7.0}
+    # compared with the lowest reference (baseline): RB 0 is 1 dB down, not 3 dB as against the recovery
+    raw = interference.snr_change(baseline, interference_snr, recovery, smooth_rbs=1)
+    assert raw[0] == pytest.approx(-1) and raw[4] == pytest.approx(-5)
+    assert interference.snr_change(baseline, interference_snr, recovery, smooth_rbs=3)[4] == pytest.approx(
+        (-4 - 5 - 1) / 3
+    )
+
+
+def test_impacted_rbs_merges_small_gaps():
+    change = {rb: 0.0 for rb in range(30)} | {rb: -3.0 for rb in (2, 3, 4, 6, 7, 20, 21)}
+    assert interference.impacted_rbs(change) == [(2, 7), (20, 21)]
+    assert interference.impacted_rbs(change, max_gap=0) == [(2, 4), (6, 7), (20, 21)]
+    assert interference.impacted_rbs(change, margin_db=3.5) == []
+
+
+def test_rb_range_hz():
+    plan = interference.FrequencyPlan(point_a_arfcn=626772, n_rb=273)
+    low, high = plan.rb_range_hz(6, 9)
+    assert low / 1e6 == pytest.approx(3401.58 + 6 * 0.36) and high - low == pytest.approx(4 * 360e3)
+
+
+def test_emission_bands_follow_uhd_siggen():
+    f, r = 3450e6, 40e6
+    assert interference.emission_bands("gaussian", f, r) == [(3430e6, 3470e6)]
+    assert interference.emission_bands("uniform", f, r) == [(3430e6, 3470e6)]
+    assert interference.emission_bands("sine", f, r, 1e6) == [(3451e6, 3451e6)]
+    assert interference.emission_bands("const", f, r, 1e6) == [(f, f)]
+    assert interference.emission_bands("2tone", f, r, 2e6) == [(3452e6, 3452e6), (3448e6, 3448e6)]
+    assert interference.emission_bands("sweep", f, r, 10e6) == [(3445e6, 3455e6)]
+    with pytest.raises(ValueError):
+        interference.emission_bands("square", f, r)
+
+
+def test_band_rbs_of_noise_and_tones():
+    plan = interference.FrequencyPlan(point_a_arfcn=626772, n_rb=273)
+    noise = plan.band_rbs(interference.emission_bands("gaussian", 3477.5e6, 40.96e6))
+    assert (noise[0], noise[-1]) == plan.rbs(3477.5e6, 40.96e6) and len(noise) == noise[-1] - noise[0] + 1
+    tones = plan.band_rbs(interference.emission_bands("2tone", 3450.72e6, 1e6, 3.6e6))
+    assert len(tones) == 2 and tones[1] - tones[0] == 20  # 7.2 MHz apart: 20 RBs of 360 kHz
+    assert plan.band_rbs(interference.emission_bands("gaussian", 3530e6, 15e6)) == []  # outside the carrier
+
+
+def test_select_series_for_one_ue():
+    names = [
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}",
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=224b}",
+        "ran_i0_noise_offset_db:oai_gnb_l1_i0_noise_offset_db",
+    ]
+    assert interference.select_series(names, "UL_MCS", "c6f9") == ["ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}"]
+    assert len(interference.select_series(names, "ul_mcs")) == 2
+    assert interference.select_series(names, "i0_noise", "c6f9") == [names[2]]  # a cell series is kept
+
+
+def test_prometheus_series_and_section_throughput(tmp_path):
+    with (tmp_path / "prometheus_timeseries.csv").open("w") as fp:
+        fp.write("query_name,metric_json,timestamp,value\n")
+        for t, v in ((20, 5.0), (10, 9.0)):
+            metric = json.dumps({"__name__": "oai_gnb_mac_ul_mcs", "rnti": "c6f9"}).replace('"', '""')
+            fp.write(f'ran_ul_mcs,"{metric}",{t},{v}\n')
+    series = interference.prometheus_series(tmp_path, "ul_mcs", "c6f9")
+    assert series == {"ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}": ([10.0, 20.0], [9.0, 5.0])}
+    report = {
+        "start": {"timestamp": {"timesecs": 100}},
+        "intervals": [{"sum": {"end": e, "bits_per_second": 1e6 * e}} for e in range(1, 7)],
+    }
+    assert interference.section_throughput(report, {"a": (100, 103), "b": (103, 106), "c": (200, 210)}) == {
+        "a": 2.0,
+        "b": 5.0,
+    }
+
+
+def test_hit_summary_and_load_impacts(tmp_path):
+    summary = interference.hit_summary([(5, 9), (20, 24)], range(20, 30))
+    assert summary["hit_in_emission"] == 5 and summary["hit_out_of_emission"] == 5
+    edges = interference.hit_summary([(5, 9), (18, 31)], range(20, 30), edge_rbs=2)
+    assert (edges["hit_in_emission"], edges["hit_at_emission_edges"], edges["hit_out_of_emission"]) == (10, 4, 5)
+    assert summary["fraction_of_emission_hit"] == 0.5 and summary["ranges"] == [[5, 9], [20, 24]]
+    assert interference.hit_summary([], [])["fraction_of_emission_hit"] is None
+    for run, gain in (("interference-b", 70), ("interference-a", 60)):
+        (tmp_path / run).mkdir()
+        (tmp_path / run / "impact.json").write_text(json.dumps({"parameters": {"gain": gain}}))
+    assert [(i["run"], i["parameters"]["gain"]) for i in interference.load_impacts(tmp_path)] == [
+        ("interference-a", 60),
+        ("interference-b", 70),
+    ]
+
+
+def test_snr_fluctuation_ignores_the_drift():
+    baseline = {rb: 12.0 + (0.5 if rb % 2 else -0.5) for rb in range(40)}
+    recovery = {rb: 14.0 for rb in range(40)}  # 2 dB of drift: removed
+    assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=1) == pytest.approx(0.506, abs=0.01)
+    assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=5) < 0.15  # the averaging lowers it
+    assert interference.snr_fluctuation_db({1: 1.0}, {1: 2.0}) == 0.0
+
+
+def test_n3xx_args_at_each_address():
+    assert interference.n3xx_args("n320", "192.168.235.106") == (
+        "product=n320,serial=31B3A77,addr=192.168.235.106,mgmt_addr=192.168.235.106,master_clock_rate=245.76e6"
+    )
+    assert interference.n3xx_args("n300", "192.168.235.104").endswith("addr=192.168.235.104,mgmt_addr=192.168.235.104")
+    assert interference.n3xx_args("n320", interference.N3XX_ADDRESSES["n320"][0]) == interference.N3XX_USRPS["n320"]
+
+
+@pytest.mark.parametrize(
+    ("working", "probed"),
+    [
+        ("192.168.235.106", ["192.168.235.105", "192.168.235.106"]),  # the run of 2026-11-29: .105 refused
+        ("192.168.235.105", ["192.168.235.105"]),
+    ],
+)
+def test_find_n3xx_args_tries_the_other_address(monkeypatch, working, probed):
+    tried = []
+
+    async def run(args, timeout):
+        address = args[-1].split("addr=")[1].split(",")[0]
+        tried.append(address)
+        if address != working:
+            raise RuntimeError("RuntimeError: Failure to create rfnoc_graph.")
+        return "probe ok"
+
+    monkeypatch.setattr(interference, "_run", run)
+    args = asyncio.run(interference.find_n3xx_args(["ssh", "root@sopnode-f1"], "n320"))
+    assert args == interference.n3xx_args("n320", working) and tried == probed
+
+
+def test_find_n3xx_args_fails_at_both_addresses(monkeypatch):
+    async def run(args, timeout):
+        raise RuntimeError("Connection refused")
+
+    monkeypatch.setattr(interference, "_run", run)
+    with pytest.raises(RuntimeError, match="no address creates the RFNoC graph"):
+        asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n300"))
