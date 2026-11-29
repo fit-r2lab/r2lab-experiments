@@ -16,7 +16,7 @@ OAI, and triggers handovers itself.
 - ``r2lab_experiments.handover.run_handover``: triggers an F1 handover and reports it with NADOR's HandoverWatch.
 - ``r2lab_experiments.ue.connect_ues``: connects COTS UEs and checks the PDU session of each one in the SMF log,
   connecting again a UE without session (connect accepted by the radio API before the UE registered).
-- ``SSHInfo.common_args``: NADOR 1.1.1 reads this attribute of IFRAN 0.0.6, which IFRAN develop replaced by
+- ``SSHInfo.common_args``: NADOR 1.1.1 reads this attribute of IFRAN 0.0.6, which IFRAN 0.0.7 replaced by
   ``get_common_args()``; importing this package gives it back.
 """
 
@@ -24,7 +24,7 @@ from importlib.resources import files
 
 
 def _ssh_common_args_compat() -> None:
-    """Give IFRAN develop's SSHInfo the ``common_args`` of IFRAN 0.0.6, read by NADOR 1.1.1 (SSH tunnels, CSI)."""
+    """Give IFRAN 0.0.7's SSHInfo the ``common_args`` of IFRAN 0.0.6, read by NADOR 1.1.1 (SSH tunnels, CSI)."""
     try:
         from ifran.models.provisioning import SSHInfo
     except ImportError:  # IFRAN is installed by the first cell of the notebooks
