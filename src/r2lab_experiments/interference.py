@@ -24,6 +24,7 @@ import csv
 import gzip
 import json
 import math
+import re
 import shlex
 import time
 import urllib.request
@@ -34,6 +35,7 @@ from typing import Any
 
 __all__ = [
     "FIT_USRPS",
+    "N3XX_ADDRESSES",
     "N3XX_USRPS",
     "UHD_ENVIRONMENT",
     "WAVEFORMS",
@@ -64,6 +66,11 @@ FIT_USRPS = {"b210": 2, "b205mini": 8}
 N3XX_USRPS = {
     "n300": "product=n300,serial=31D98C7,addr=192.168.235.103,mgmt_addr=192.168.235.103",
     "n320": "product=n320,serial=31B3A77,addr=192.168.235.105,mgmt_addr=192.168.235.105,master_clock_rate=245.76e6",
+}
+# Each N3xx answers on one of two addresses (5g_ansible n3xx_ip_swap): the first of N3XX_USRPS, or the other one
+N3XX_ADDRESSES = {
+    "n300": ("192.168.235.103", "192.168.235.104"),
+    "n320": ("192.168.235.105", "192.168.235.106"),
 }
 # UHD 4.7 and GNU Radio built in /usr/local by the uhd_gnuradio role: GNU Radio must use this libuhd, not a system one
 # (5g_ansible), and its Python modules, which the Debian layout puts in /usr/local/lib/python3/dist-packages
@@ -208,6 +215,29 @@ async def wait_usrp(ssh: list[str], usrp_args: str, *, timeout: float = 600, per
             if time.monotonic() > deadline:
                 raise
             await asyncio.sleep(period)
+
+
+def n3xx_args(usrp: str, address: str) -> str:
+    """UHD arguments of an R2Lab N300/N320 at one of its addresses (``addr`` and ``mgmt_addr``)."""
+    return re.sub(r"(?<=addr=)[0-9.]+", address, N3XX_USRPS[usrp])
+
+
+async def find_n3xx_args(ssh: list[str], usrp: str, *, timeout: float = 180) -> str:
+    """
+    UHD arguments of the N300/N320 at the address where it works from the host of ``ssh``, as 5g_ansible retries the
+    other address of the device. ``uhd_find_devices`` finds the device at both addresses, but only one carries its
+    data: ``uhd_usrp_probe`` creates the RFNoC graph, as ``uhd_siggen`` does ("Failure to create rfnoc_graph",
+    "Connection refused" at the other address). Tries the addresses of ``N3XX_ADDRESSES`` in turn.
+    """
+    errors = []
+    for address in N3XX_ADDRESSES[usrp]:
+        args = n3xx_args(usrp, address)
+        try:
+            await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(args)}"], timeout)
+            return args
+        except RuntimeError as exc:
+            errors.append(f"{address}: {str(exc)[-600:]}")
+    raise RuntimeError(f"{usrp}: no address creates the RFNoC graph\n" + "\n".join(errors))
 
 
 async def power_off_fit_node(slice_name: str, fit_number: int) -> str:
@@ -436,6 +466,26 @@ class LiveSpectrum:
         await _run(fit_command(self.slice_name, self.fit_number, "tigervncserver -kill :1 || true"), 60)
 
 
+def emission_bands(waveform: str, freq: float, rate: float, waveform_freq: float = 0.0) -> list[tuple[float, float]]:
+    """
+    Frequencies (low, high), in Hz, where ``uhd_siggen`` puts its energy (GNU Radio ``uhd_siggen_base.py``): the
+    noises (``gaussian``, ``uniform``) cover the sample rate around ``freq``; ``sine`` is one tone at
+    ``freq + waveform_freq``, ``const`` one at ``freq``, ``2tone`` two at ``freq ± waveform_freq`` (second tone by
+    default at ``-waveform_freq``); ``sweep`` covers ``freq ± waveform_freq / 2``. A tone has low = high.
+    """
+    if waveform in ("gaussian", "uniform"):
+        return [(freq - rate / 2, freq + rate / 2)]
+    if waveform == "sweep":
+        return [(freq - abs(waveform_freq) / 2, freq + abs(waveform_freq) / 2)]
+    if waveform == "const":
+        return [(freq, freq)]
+    if waveform == "sine":
+        return [(freq + waveform_freq, freq + waveform_freq)]
+    if waveform == "2tone":
+        return [(freq + waveform_freq, freq + waveform_freq), (freq - waveform_freq, freq - waveform_freq)]
+    raise ValueError(f"unknown uhd_siggen waveform {waveform!r}")
+
+
 @dataclass(frozen=True)
 class FrequencyPlan:
     """Carrier of the cell and the resource block (RB) grid, to place the interference and read the CSI per RB."""
@@ -468,6 +518,19 @@ class FrequencyPlan:
     @property
     def center_hz(self) -> float:
         return (self.low_hz + self.high_hz) / 2
+
+    def band_rbs(self, bands: Iterable[tuple[float, float]]) -> list[int]:
+        """RBs of the carrier that the bands (low, high Hz; a tone has low = high) overlap."""
+        rbs: set[int] = set()
+        for low, high in bands:
+            found = self.rbs((low + high) / 2, high - low)
+            if found:
+                rbs.update(range(found[0], found[1] + 1))
+        return sorted(rbs)
+
+    def rb_range_hz(self, first: int, last: int) -> tuple[float, float]:
+        """Lower edge of RB first and upper edge of RB last."""
+        return self.low_hz + first * self.rb_hz, self.low_hz + (last + 1) * self.rb_hz
 
     @property
     def ssb_hz(self) -> float | None:
@@ -511,6 +574,13 @@ def section_windows(run_directory: str | Path) -> dict[str, tuple[float, float]]
     }
 
 
+def _series_name(row: dict[str, str]) -> str:
+    """Name of an exported Prometheus series: query, metric name and its rnti/ue_name/imsi labels when present."""
+    metric = json.loads(row.get("metric_json") or "{}")
+    label = ",".join(f"{k}={metric[k]}" for k in ("rnti", "ue_name", "imsi") if metric.get(k))
+    return f"{row['query_name']}:{metric.get('__name__', '')}" + (f"{{{label}}}" if label else "")
+
+
 def prometheus_section_means(
     run_directory: str | Path, query_names: Iterable[str] | None = None, *, metric_filter: str = ""
 ) -> dict[str, dict[str, float]]:
@@ -527,9 +597,7 @@ def prometheus_section_means(
         for row in csv.DictReader(fp):
             if names is not None and row["query_name"] not in names:
                 continue
-            metric = json.loads(row.get("metric_json") or "{}")
-            label = ",".join(f"{k}={metric[k]}" for k in ("rnti", "ue_name", "imsi") if metric.get(k))
-            series = f"{row['query_name']}:{metric.get('__name__', '')}" + (f"{{{label}}}" if label else "")
+            series = _series_name(row)
             if words and not any(w in series.lower() for w in words):
                 continue
             try:
@@ -540,6 +608,83 @@ def prometheus_section_means(
                 if start <= t <= end:
                     sums.setdefault(series, {}).setdefault(section, []).append(value)
     return {s: {sec: sum(v) / len(v) for sec, v in per.items() if v} for s, per in sorted(sums.items())}
+
+
+def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
+    """
+    Series whose name contains pattern (case ignored), for one UE: with rnti, a series of another RNTI is left out
+    (series without rnti label, such as the cell I0, are kept).
+    """
+    found = []
+    for name in names:
+        if pattern.lower() not in name.lower():
+            continue
+        if rnti and "rnti=" in name and f"rnti={rnti}" not in name:
+            continue
+        found.append(name)
+    return sorted(found)
+
+
+def prometheus_series(
+    run_directory: str | Path, pattern: str, rnti: str | None = None
+) -> dict[str, tuple[list[float], list[float]]]:
+    """Time series of the exported Prometheus series selected as in ``select_series``: {series: (epochs, values)}."""
+    points: dict[str, list[tuple[float, float]]] = {}
+    with (Path(run_directory) / "prometheus_timeseries.csv").open(newline="") as fp:
+        for row in csv.DictReader(fp):
+            name = _series_name(row)
+            if not select_series([name], pattern, rnti):
+                continue
+            try:
+                points.setdefault(name, []).append((float(row["timestamp"]), float(row["value"])))
+            except ValueError:
+                continue
+    series = {}
+    for name, values in sorted(points.items()):
+        values.sort()
+        series[name] = ([t for t, _ in values], [v for _, v in values])
+    return series
+
+
+def section_throughput(report: dict[str, Any], windows: dict[str, tuple[float, float]]) -> dict[str, float]:
+    """Mean iperf throughput (Mbit/s) in each section, from the per-second intervals of an iperf3 report."""
+    times, mbps = iperf_intervals(report)
+    means = {}
+    for section, (start, end) in windows.items():
+        values = [v for t, v in zip(times, mbps) if start < t <= end]
+        if values:
+            means[section] = sum(values) / len(values)
+    return means
+
+
+def hit_summary(hits: list[tuple[int, int]], emission_rbs: Iterable[int], *, edge_rbs: int = 0) -> dict[str, Any]:
+    """
+    RBs hit (ranges of ``impacted_rbs``) against the RBs of the emission: how many of the emitted RBs are hit, and how
+    many RBs are hit out of the emission (another cause, or energy of the generator out of its band). The RBs within
+    edge_rbs of the emission are counted apart: the smoothing and the noise estimate (neighbour RBs) spread the
+    effect of the emission over them.
+    """
+    emitted = set(emission_rbs)
+    hit = {rb for first, last in hits for rb in range(first, last + 1)}
+    edges = {rb + offset for rb in emitted for offset in range(-edge_rbs, edge_rbs + 1)} - emitted
+    return {
+        "emitted_rbs": len(emitted),
+        "hit_in_emission": len(hit & emitted),
+        "hit_at_emission_edges": len(hit & edges),
+        "hit_out_of_emission": len(hit - emitted - edges),
+        "fraction_of_emission_hit": len(hit & emitted) / len(emitted) if emitted else None,
+        "ranges": [list(r) for r in hits],
+    }
+
+
+def load_impacts(results_directory: str | Path) -> list[dict[str, Any]]:
+    """The ``impact.json`` summaries of the runs of a results directory (saved by the analysis), oldest first."""
+    impacts = []
+    for path in sorted(Path(results_directory).glob("*/impact.json")):
+        impact = json.loads(path.read_text())
+        impact["run"] = path.parent.name
+        impacts.append(impact)
+    return impacts
 
 
 def iperf_intervals(report: dict[str, Any]) -> tuple[list[float], list[float]]:
@@ -582,6 +727,173 @@ def csi_rb_power(path: str | Path) -> tuple[list[int], list[float], int]:
             rows += 1
     rbs = sorted(totals)
     return rbs, [10 * math.log10(totals[i][0] / totals[i][1] + 1e-20) for i in rbs], rows
+
+
+def traffic_rnti(means: dict[str, dict[str, float]], direction: str) -> str | None:
+    """
+    RNTI (hexadecimal, without 0x) of the UE with the highest MAC goodput in the ``<direction>_baseline`` section,
+    from ``prometheus_section_means``: the iperf UE, among the UEs of the room attached without traffic. None when
+    no series has a per-RNTI goodput (OCUDU queries).
+    """
+    word = "ul_goodput" if direction == "uplink" else "dl_goodput"
+    best = None
+    for series, per_section in means.items():
+        value = per_section.get(f"{direction}_baseline")
+        if word in series and "rnti=" in series and value is not None and (best is None or value > best[0]):
+            best = (value, series.split("rnti=", 1)[1].split(",", 1)[0].rstrip("}"))
+    return best[1] if best else None
+
+
+def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], list[float], list[float], int]:
+    """
+    Per RB of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), over the rows of one UE (``rnti``, hexadecimal
+    with or without 0x) or of all UEs: mean power ``real² + imag²`` in dB, and standard deviation in dB of the power
+    of the rows (SRS occasions, receive antennas, ports). Rows of zero power, such as an RB without SRS, are left out.
+    Returns (RBs, mean dB, standard deviation dB, rows used).
+    """
+    want = None if rnti is None else int(rnti, 16)
+    stats: dict[int, list[float]] = {}  # rb: [sum of powers, count, mean of dB, M2 of dB]
+    rows = 0
+    columns = None
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as fp:
+        for line in fp:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split(",")
+            if columns is None:  # column header
+                names = [c.strip() for c in fields]
+                columns = (names.index("rnti"), names.index("rb"), names.index("real"), names.index("imag"))
+                continue
+            try:
+                if want is not None and int(fields[columns[0]], 16) != want:
+                    continue
+                index = int(fields[columns[1]])
+                power = float(fields[columns[2]]) ** 2 + float(fields[columns[3]]) ** 2
+            except (ValueError, IndexError):
+                continue
+            if power <= 0:
+                continue
+            stat = stats.setdefault(index, [0.0, 0, 0.0, 0.0])
+            db = 10 * math.log10(power)
+            stat[0] += power
+            stat[1] += 1
+            delta = db - stat[2]  # Welford: running mean and variance of the dB values
+            stat[2] += delta / stat[1]
+            stat[3] += delta * (db - stat[2])
+            rows += 1
+    rbs = sorted(stats)
+    mean_db = [10 * math.log10(stats[i][0] / stats[i][1]) for i in rbs]
+    std_db = [math.sqrt(stats[i][3] / stats[i][1]) for i in rbs]
+    return rbs, mean_db, std_db, rows
+
+
+def csi_rb_snr(path: str | Path, rnti: str | None = None) -> tuple[list[int], list[float], int]:
+    """
+    SNR per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), for one UE
+    (``rnti``, hexadecimal with or without 0x) or all UEs.
+
+    For each SRS occasion, receive antenna and port, the estimate of an RB is H + N. The channel H changes little from
+    one RB to the next (static UE), the noise N is independent: the second difference
+    ``e = Ĥ[rb] - (Ĥ[rb-1] + Ĥ[rb+1]) / 2`` is mostly noise, of power 1.5 x the noise power. The SNR of an RB is
+    ``(E|Ĥ|² - N) / N`` with ``N = E|e|² / 1.5``. A power change of an occasion (UE power control, gain) scales both terms: unlike the
+    mean |H|², the SNR shows the noise. RBs without estimate, and the edges, are left out.
+    Returns (RBs, SNR dB, estimates used).
+    """
+    want = None if rnti is None else int(rnti, 16)
+    signal: dict[int, float] = {}
+    noise: dict[int, float] = {}
+    used = 0
+
+    def flush(h: dict[int, complex]) -> None:
+        nonlocal used
+        for rb, value in h.items():
+            if rb - 1 in h and rb + 1 in h:
+                error = value - (h[rb - 1] + h[rb + 1]) / 2
+                signal[rb] = signal.get(rb, 0.0) + abs(value) ** 2
+                noise[rb] = noise.get(rb, 0.0) + abs(error) ** 2 / 1.5
+                used += 1
+
+    columns = None
+    occasion, estimates = None, {}
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as fp:
+        for line in fp:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split(",")
+            if columns is None:  # column header
+                names = [c.strip() for c in fields]
+                columns = [names.index(n) for n in ("frame", "slot", "rnti", "ant_rx", "port_tx", "rb", "real", "imag")]
+                continue
+            try:
+                frame, slot, ue, antenna, port, rb, real, imag = (fields[i] for i in columns)
+                if want is not None and int(ue, 16) != want:
+                    continue
+                value = complex(float(real), float(imag))
+                key = (frame, slot, ue, antenna, port)
+                index = int(rb)
+            except (ValueError, IndexError):
+                continue
+            if key != occasion:  # the rows of an occasion are contiguous in the file
+                flush(estimates)
+                occasion, estimates = key, {}
+            if value:
+                estimates[index] = value
+    flush(estimates)
+    # E|Ĥ|² is |H|² + the noise power: the noise is removed from it (RBs where the noise dominates are left out)
+    rbs = sorted(rb for rb in signal if 0 < noise[rb] < signal[rb])
+    return rbs, [10 * math.log10((signal[rb] - noise[rb]) / noise[rb]) for rb in rbs], used
+
+
+def snr_change(
+    baseline: dict[int, float], interference: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5
+) -> dict[int, float]:
+    """
+    SNR change (dB) of each RB in the interference section, compared with the lowest of the baseline and the
+    recovery: compared with both, a drift of the channel between the sections is not taken for the noise. The change
+    is averaged over smooth_rbs neighbour RBs, as the SNR of a single RB fluctuates by 1 to 2 dB.
+    """
+    rbs = sorted(set(baseline) & set(interference) & set(recovery))
+    return _smooth({rb: interference[rb] - min(baseline[rb], recovery[rb]) for rb in rbs}, smooth_rbs)
+
+
+def _smooth(values: dict[int, float], smooth_rbs: int) -> dict[int, float]:
+    """Average of each RB over the smooth_rbs RBs around it (those present)."""
+    half = smooth_rbs // 2
+    smoothed = {}
+    for rb in values:
+        around = [values[i] for i in range(rb - half, rb + half + 1) if i in values]
+        smoothed[rb] = sum(around) / len(around)
+    return smoothed
+
+
+def snr_fluctuation_db(baseline: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5) -> float:
+    """
+    Fluctuation (dB) of the SNR per RB between two sections without emission, the baseline and the recovery, averaged
+    over smooth_rbs RBs as in ``snr_change``: the standard deviation of their difference, its mean (a drift of the
+    channel or of the UE power) removed. Below about three times this value, a change is not told from chance.
+    """
+    rbs = sorted(set(baseline) & set(recovery))
+    values = list(_smooth({rb: baseline[rb] - recovery[rb] for rb in rbs}, smooth_rbs).values())
+    if len(values) < 2:
+        return 0.0
+    mean = sum(values) / len(values)
+    return math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1))
+
+
+def impacted_rbs(change: dict[int, float], *, margin_db: float = 2.0, max_gap: int = 2) -> list[tuple[int, int]]:
+    """
+    Ranges (first, last) of the RBs whose SNR change (``snr_change``) is below -margin_db; ranges separated by at
+    most max_gap RBs are merged.
+    """
+    ranges: list[tuple[int, int]] = []
+    for rb in sorted(rb for rb, value in change.items() if value < -margin_db):
+        if ranges and rb - ranges[-1][1] <= max_gap + 1:
+            ranges[-1] = (ranges[-1][0], rb)
+        else:
+            ranges.append((rb, rb))
+    return ranges
 
 
 def _grafana(url: str, path: str, body: dict | None = None, auth=("admin", "admin")) -> Any:
