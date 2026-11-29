@@ -160,6 +160,40 @@ def test_sections_and_prometheus_means(tmp_path):
     assert prometheus_section_means(tmp_path, metric_filter="bler") == {}
 
 
+def test_srsran_goodput_and_bler(tmp_path):
+    """OCUDU (srsRAN metrics): goodput and BLER derived under the OAI names, so that the same words select them."""
+    write_run(tmp_path)
+    rows = []
+    for name, query, t, v in [
+        ("ue_ul_brate", "srsran_ul_bitrate_raw", 12, 40e6),
+        ("ue_ul_brate", "srsran_ul_bitrate_raw", 32, 20e6),
+        ("ue_ul_nof_ok", "srsran_ul_transmissions_ok_raw", 12, 90),
+        ("ue_ul_nof_nok", "srsran_ul_transmissions_nok_raw", 12, 10),
+        ("ue_ul_nof_ok", "srsran_ul_transmissions_ok_raw", 32, 0),
+        ("ue_ul_nof_nok", "srsran_ul_transmissions_nok_raw", 32, 0),  # no transmission: no BLER point
+        ("ue_ul_nof_ok", "srsran_ul_transmissions_ok_raw", 35, 50),
+        ("ue_ul_nof_nok", "srsran_ul_transmissions_nok_raw", 35, 50),
+    ]:
+        metric = json.dumps({"__name__": name, "rnti": "17927", "pci": "1"}).replace('"', '""')
+        rows.append(f'{query},q,{t},{v},"{metric}"')
+    with (tmp_path / "prometheus_timeseries.csv").open("a") as fp:
+        fp.write("\n".join(rows) + "\n")
+    means = prometheus_section_means(tmp_path, metric_filter="goodput,bler")
+    assert means == {
+        "derived:ue_ul_bler{rnti=17927}": {"ul_baseline": 0.1, "ul_interference": 0.5},
+        "derived:ue_ul_goodput_mbps{rnti=17927}": {"ul_baseline": 40.0, "ul_interference": 20.0},
+    }
+    assert (
+        interference.traffic_rnti(
+            {k: {f"uplink_{s[3:]}": v for s, v in per.items()} for k, per in means.items()},
+            "uplink",
+        )
+        == "17927"
+    )
+    series = interference.prometheus_series(tmp_path, "ul_bler", "17927")
+    assert series == {"derived:ue_ul_bler{rnti=17927}": ([12.0, 35.0], [0.1, 0.5])}
+
+
 def test_iperf_intervals():
     report = {
         "start": {"timestamp": {"timesecs": 1000}},
@@ -422,8 +456,24 @@ def test_select_series_for_one_ue():
         "ran_i0_noise_offset_db:oai_gnb_l1_i0_noise_offset_db",
     ]
     assert interference.select_series(names, "UL_MCS", "c6f9") == ["ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}"]
-    assert len(interference.select_series(names, "ul_mcs")) == 2
+    assert interference.select_series(names, "ul_mcs") == []  # iperf UE unknown: UEs are never mixed
+    assert interference.select_series(names, "i0_noise") == [names[2]]
     assert interference.select_series(names, "i0_noise", "c6f9") == [names[2]]  # a cell series is kept
+    # an RNTI that begins another one (decimal labels of srsRAN) selects its own series only
+    decimal = ["derived:ue_ul_bler{rnti=1792}", "derived:ue_ul_bler{rnti=17927}"]
+    assert interference.select_series(decimal, "ul_bler", "1792") == [decimal[0]]
+
+
+def test_ue_sections():
+    """The iperf UE attached again during the emission: its RNTI has no series in the following sections."""
+    means = {
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}": {"uplink_baseline": 13.0, "uplink_interference": 9.0},
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=d001}": {"uplink_interference": 4.0, "uplink_recovery": 12.0},
+        "ran_i0_noise_offset_db:oai_gnb_l1_i0_noise_offset_db": {"uplink_recovery": -12.0},
+        "ran_dl_mcs:oai_gnb_mac_dl_mcs{rnti=c6f9}": {"downlink_recovery": 20.0},
+    }
+    assert interference.ue_sections(means, "c6f9", "uplink") == ["baseline", "interference"]
+    assert interference.ue_sections(means, "c6f", "uplink") == []
 
 
 def test_prometheus_series_and_section_throughput(tmp_path):
