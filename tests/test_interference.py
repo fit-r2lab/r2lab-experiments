@@ -160,6 +160,40 @@ def test_sections_and_prometheus_means(tmp_path):
     assert prometheus_section_means(tmp_path, metric_filter="bler") == {}
 
 
+def test_srsran_goodput_and_bler(tmp_path):
+    """OCUDU (srsRAN metrics): goodput and BLER derived under the OAI names, so that the same words select them."""
+    write_run(tmp_path)
+    rows = []
+    for name, query, t, v in [
+        ("ue_ul_brate", "srsran_ul_bitrate_raw", 12, 40e6),
+        ("ue_ul_brate", "srsran_ul_bitrate_raw", 32, 20e6),
+        ("ue_ul_nof_ok", "srsran_ul_transmissions_ok_raw", 12, 90),
+        ("ue_ul_nof_nok", "srsran_ul_transmissions_nok_raw", 12, 10),
+        ("ue_ul_nof_ok", "srsran_ul_transmissions_ok_raw", 32, 0),
+        ("ue_ul_nof_nok", "srsran_ul_transmissions_nok_raw", 32, 0),  # no transmission: no BLER point
+        ("ue_ul_nof_ok", "srsran_ul_transmissions_ok_raw", 35, 50),
+        ("ue_ul_nof_nok", "srsran_ul_transmissions_nok_raw", 35, 50),
+    ]:
+        metric = json.dumps({"__name__": name, "rnti": "17927", "pci": "1"}).replace('"', '""')
+        rows.append(f'{query},q,{t},{v},"{metric}"')
+    with (tmp_path / "prometheus_timeseries.csv").open("a") as fp:
+        fp.write("\n".join(rows) + "\n")
+    means = prometheus_section_means(tmp_path, metric_filter="goodput,bler")
+    assert means == {
+        "derived:ue_ul_bler{rnti=17927}": {"ul_baseline": 0.1, "ul_interference": 0.5},
+        "derived:ue_ul_goodput_mbps{rnti=17927}": {"ul_baseline": 40.0, "ul_interference": 20.0},
+    }
+    assert (
+        interference.traffic_rnti(
+            {k: {f"uplink_{s[3:]}": v for s, v in per.items()} for k, per in means.items()},
+            "uplink",
+        )
+        == "17927"
+    )
+    series = interference.prometheus_series(tmp_path, "ul_bler", "17927")
+    assert series == {"derived:ue_ul_bler{rnti=17927}": ([12.0, 35.0], [0.1, 0.5])}
+
+
 def test_iperf_intervals():
     report = {
         "start": {"timestamp": {"timesecs": 1000}},
