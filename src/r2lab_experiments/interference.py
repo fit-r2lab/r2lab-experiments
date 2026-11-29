@@ -24,6 +24,7 @@ import csv
 import gzip
 import json
 import math
+import re
 import shlex
 import time
 import urllib.request
@@ -34,6 +35,7 @@ from typing import Any
 
 __all__ = [
     "FIT_USRPS",
+    "N3XX_ADDRESSES",
     "N3XX_USRPS",
     "UHD_ENVIRONMENT",
     "WAVEFORMS",
@@ -64,6 +66,11 @@ FIT_USRPS = {"b210": 2, "b205mini": 8}
 N3XX_USRPS = {
     "n300": "product=n300,serial=31D98C7,addr=192.168.235.103,mgmt_addr=192.168.235.103",
     "n320": "product=n320,serial=31B3A77,addr=192.168.235.105,mgmt_addr=192.168.235.105,master_clock_rate=245.76e6",
+}
+# Each N3xx answers on one of two addresses (5g_ansible n3xx_ip_swap): the first of N3XX_USRPS, or the other one
+N3XX_ADDRESSES = {
+    "n300": ("192.168.235.103", "192.168.235.104"),
+    "n320": ("192.168.235.105", "192.168.235.106"),
 }
 # UHD 4.7 and GNU Radio built in /usr/local by the uhd_gnuradio role: GNU Radio must use this libuhd, not a system one
 # (5g_ansible), and its Python modules, which the Debian layout puts in /usr/local/lib/python3/dist-packages
@@ -208,6 +215,29 @@ async def wait_usrp(ssh: list[str], usrp_args: str, *, timeout: float = 600, per
             if time.monotonic() > deadline:
                 raise
             await asyncio.sleep(period)
+
+
+def n3xx_args(usrp: str, address: str) -> str:
+    """UHD arguments of an R2Lab N300/N320 at one of its addresses (``addr`` and ``mgmt_addr``)."""
+    return re.sub(r"(?<=addr=)[0-9.]+", address, N3XX_USRPS[usrp])
+
+
+async def find_n3xx_args(ssh: list[str], usrp: str, *, timeout: float = 180) -> str:
+    """
+    UHD arguments of the N300/N320 at the address where it works from the host of ``ssh``, as 5g_ansible retries the
+    other address of the device. ``uhd_find_devices`` finds the device at both addresses, but only one carries its
+    data: ``uhd_usrp_probe`` creates the RFNoC graph, as ``uhd_siggen`` does ("Failure to create rfnoc_graph",
+    "Connection refused" at the other address). Tries the addresses of ``N3XX_ADDRESSES`` in turn.
+    """
+    errors = []
+    for address in N3XX_ADDRESSES[usrp]:
+        args = n3xx_args(usrp, address)
+        try:
+            await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(args)}"], timeout)
+            return args
+        except RuntimeError as exc:
+            errors.append(f"{address}: {str(exc)[-600:]}")
+    raise RuntimeError(f"{usrp}: no address creates the RFNoC graph\n" + "\n".join(errors))
 
 
 async def power_off_fit_node(slice_name: str, fit_number: int) -> str:

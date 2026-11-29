@@ -453,3 +453,42 @@ def test_snr_fluctuation_ignores_the_drift():
     assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=1) == pytest.approx(0.506, abs=0.01)
     assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=5) < 0.15  # the averaging lowers it
     assert interference.snr_fluctuation_db({1: 1.0}, {1: 2.0}) == 0.0
+
+
+def test_n3xx_args_at_each_address():
+    assert interference.n3xx_args("n320", "192.168.235.106") == (
+        "product=n320,serial=31B3A77,addr=192.168.235.106,mgmt_addr=192.168.235.106,master_clock_rate=245.76e6"
+    )
+    assert interference.n3xx_args("n300", "192.168.235.104").endswith("addr=192.168.235.104,mgmt_addr=192.168.235.104")
+    assert interference.n3xx_args("n320", interference.N3XX_ADDRESSES["n320"][0]) == interference.N3XX_USRPS["n320"]
+
+
+@pytest.mark.parametrize(
+    ("working", "probed"),
+    [
+        ("192.168.235.106", ["192.168.235.105", "192.168.235.106"]),  # the run of 2026-11-29: .105 refused
+        ("192.168.235.105", ["192.168.235.105"]),
+    ],
+)
+def test_find_n3xx_args_tries_the_other_address(monkeypatch, working, probed):
+    tried = []
+
+    async def run(args, timeout):
+        address = args[-1].split("addr=")[1].split(",")[0]
+        tried.append(address)
+        if address != working:
+            raise RuntimeError("RuntimeError: Failure to create rfnoc_graph.")
+        return "probe ok"
+
+    monkeypatch.setattr(interference, "_run", run)
+    args = asyncio.run(interference.find_n3xx_args(["ssh", "root@sopnode-f1"], "n320"))
+    assert args == interference.n3xx_args("n320", working) and tried == probed
+
+
+def test_find_n3xx_args_fails_at_both_addresses(monkeypatch):
+    async def run(args, timeout):
+        raise RuntimeError("Connection refused")
+
+    monkeypatch.setattr(interference, "_run", run)
+    with pytest.raises(RuntimeError, match="no address creates the RFNoC graph"):
+        asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n300"))
