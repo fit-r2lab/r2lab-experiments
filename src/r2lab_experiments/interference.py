@@ -860,30 +860,38 @@ def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], 
     return rbs, mean_db, std_db, rows
 
 
-def csi_rb_snr(path: str | Path, rnti: str | None = None) -> tuple[list[int], list[float], int]:
+def csi_rb_signal_noise(path: str | Path, rnti: str) -> tuple[list[int], list[float], list[float], int]:
     """
-    SNR per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), for one UE
-    (``rnti``, hexadecimal with or without 0x) or all UEs.
+    Signal and noise power per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz``
+    cut), for one UE (``rnti``, hexadecimal with or without 0x), in dB of the units of the estimates.
 
-    For each SRS occasion, receive antenna and port, the estimate of an RB is H + N. The channel H changes little from
-    one RB to the next (static UE), the noise N is independent: the second difference
-    ``e = Ĥ[rb] - (Ĥ[rb-1] + Ĥ[rb+1]) / 2`` is mostly noise, of power 1.5 x the noise power. The SNR of an RB is
-    ``(E|Ĥ|² - N) / N`` with ``N = E|e|² / 1.5``. A power change of an occasion (UE power control, gain) scales both terms: unlike the
-    mean |H|², the SNR shows the noise. RBs without estimate, and the edges, are left out.
-    Returns (RBs, SNR dB, estimates used).
+    For each SRS occasion, receive antenna and port, the estimate of an RB is ``Ĥ = H + W``: the channel, scaled by
+    the power of the UE, plus the noise of the receiver. The channel changes little from one RB to the next, the noise
+    is independent: the second difference ``e = Ĥ[rb] - (Ĥ[rb-1] + Ĥ[rb+1]) / 2`` is mostly noise, of power 1.5 times
+    the noise power N. A timing offset of the UE turns the phase of the estimate linearly across the RBs: this phase
+    is removed from each occasion first, so that the second difference does not count it as noise. Per RB: noise
+    ``N = E|e|² / 1.5`` and signal ``E|Ĥ|² - N``. The signal follows the power of the UE (power control), the noise
+    follows what the receiver gets besides the UE (thermal noise, interference). RBs without estimate, the edges, and
+    the RBs where the noise exceeds the estimate are left out. Returns (RBs, signal dB, noise dB, estimates used).
     """
-    want = None if rnti is None else int(rnti, 16)
-    signal: dict[int, float] = {}
+    want = int(rnti, 16)
+    power: dict[int, float] = {}
     noise: dict[int, float] = {}
+    count: dict[int, int] = {}
     used = 0
 
     def flush(h: dict[int, complex]) -> None:
         nonlocal used
+        turn = sum((h[rb + 1] * h[rb].conjugate() for rb in h if rb + 1 in h), 0j)
+        if turn:  # linear phase across the RBs (timing offset): removed
+            step = turn / abs(turn)
+            h = {rb: value * step ** (-rb) for rb, value in h.items()}
         for rb, value in h.items():
             if rb - 1 in h and rb + 1 in h:
                 error = value - (h[rb - 1] + h[rb + 1]) / 2
-                signal[rb] = signal.get(rb, 0.0) + abs(value) ** 2
+                power[rb] = power.get(rb, 0.0) + abs(value) ** 2
                 noise[rb] = noise.get(rb, 0.0) + abs(error) ** 2 / 1.5
+                count[rb] = count.get(rb, 0) + 1
                 used += 1
 
     columns = None
@@ -900,7 +908,7 @@ def csi_rb_snr(path: str | Path, rnti: str | None = None) -> tuple[list[int], li
                 continue
             try:
                 frame, slot, ue, antenna, port, rb, real, imag = (fields[i] for i in columns)
-                if want is not None and int(ue, 16) != want:
+                if int(ue, 16) != want:
                     continue
                 value = complex(float(real), float(imag))
                 key = (frame, slot, ue, antenna, port)
@@ -913,9 +921,16 @@ def csi_rb_snr(path: str | Path, rnti: str | None = None) -> tuple[list[int], li
             if value:
                 estimates[index] = value
     flush(estimates)
-    # E|Ĥ|² is |H|² + the noise power: the noise is removed from it (RBs where the noise dominates are left out)
-    rbs = sorted(rb for rb in signal if 0 < noise[rb] < signal[rb])
-    return rbs, [10 * math.log10((signal[rb] - noise[rb]) / noise[rb]) for rb in rbs], used
+    rbs = sorted(rb for rb in power if 0 < noise[rb] < power[rb])
+    signal_db = [10 * math.log10((power[rb] - noise[rb]) / count[rb]) for rb in rbs]
+    noise_db = [10 * math.log10(noise[rb] / count[rb]) for rb in rbs]
+    return rbs, signal_db, noise_db, used
+
+
+def csi_rb_snr(path: str | Path, rnti: str) -> tuple[list[int], list[float], int]:
+    """SNR per RB (dB) of the SRS channel estimates of one UE: signal minus noise of ``csi_rb_signal_noise``."""
+    rbs, signal_db, noise_db, used = csi_rb_signal_noise(path, rnti)
+    return rbs, [s - n for s, n in zip(signal_db, noise_db)], used
 
 
 def snr_change(
@@ -940,11 +955,41 @@ def _smooth(values: dict[int, float], smooth_rbs: int) -> dict[int, float]:
     return smoothed
 
 
+def noise_rise(
+    baseline: dict[int, float], interference: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5
+) -> dict[int, float]:
+    """
+    Noise rise (dB) of each RB in the interference section, compared with the highest of the baseline and the
+    recovery (noise per RB of ``csi_rb_signal_noise``), averaged over smooth_rbs neighbour RBs: compared with both, a
+    drift between the sections is not taken for the emission.
+    """
+    rbs = sorted(set(baseline) & set(interference) & set(recovery))
+    return _smooth({rb: interference[rb] - max(baseline[rb], recovery[rb]) for rb in rbs}, smooth_rbs)
+
+
+def band_means(values: dict[int, float], emission_rbs: Iterable[int], *, edge_rbs: int = 0) -> dict[str, float | None]:
+    """
+    Mean of a quantity per RB in the RBs of the emission (``in``) and out of it (``out``), the edge_rbs RBs on each
+    side of each limit of the emission left out of both. None when there is no such RB.
+    """
+    emitted = set(emission_rbs)
+    near = {rb + d for rb in emitted for d in range(-edge_rbs, edge_rbs + 1)}
+    edges = near - emitted | {
+        rb for rb in emitted if any(rb + d not in emitted for d in range(-edge_rbs, edge_rbs + 1))
+    }
+    groups = {"in": [], "out": []}
+    for rb, value in values.items():
+        if rb not in edges:
+            groups["in" if rb in emitted else "out"].append(value)
+    return {k: sum(v) / len(v) if v else None for k, v in groups.items()}
+
+
 def snr_fluctuation_db(baseline: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5) -> float:
     """
-    Fluctuation (dB) of the SNR per RB between two sections without emission, the baseline and the recovery, averaged
-    over smooth_rbs RBs as in ``snr_change``: the standard deviation of their difference, its mean (a drift of the
-    channel or of the UE power) removed. Below about three times this value, a change is not told from chance.
+    Fluctuation (dB) of a quantity per RB (SNR, noise) between two sections without emission, the baseline and the
+    recovery, averaged over smooth_rbs RBs as in ``snr_change``: the standard deviation of their difference, its mean
+    (a drift of the channel or of the UE power) removed. Below about three times this value, a change is not told
+    from chance.
     """
     rbs = sorted(set(baseline) & set(recovery))
     values = list(_smooth({rb: baseline[rb] - recovery[rb] for rb in rbs}, smooth_rbs).values())

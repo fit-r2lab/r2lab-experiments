@@ -393,14 +393,77 @@ def test_csi_rb_snr_recovers_the_snr_of_each_rb(tmp_path):
     assert all(abs(by_rb[rb] - 5) < 1 for rb in range(22, 38))  # E|Ĥ|² minus the noise: no bias at low SNR
 
 
-def test_csi_rb_snr_ignores_the_power_of_each_occasion(tmp_path):
+def _csi_receiver(path, *, ue_gain_db=0.0, noise_db_per_rb=None, delay_ns=0.0, occasions=200, n_rb=40, seed=5):
+    """CSI cut as the receiver sees it: the channel scaled by the UE power, a timing offset (linear phase across the
+    RBs), plus a receiver noise independent of the UE (its power per RB in dB, 0 dB by default)."""
+    import random
+
+    rng = random.Random(seed)
+    lines = [CSI_HEADER.rstrip("\n")]
+    amplitude = 10 * 10 ** (ue_gain_db / 20)  # signal 20 dB above a 0 dB noise
+    for occasion in range(occasions):
+        for rb in range(n_rb):
+            phase = 0.3 * math.sin(0.05 * rb) - 2 * math.pi * delay_ns * 1e-9 * 360e3 * rb
+            sigma = math.sqrt(10 ** ((noise_db_per_rb or {}).get(rb, 0.0) / 10) / 2)
+            value = amplitude * complex(math.cos(phase), math.sin(phase)) + complex(
+                rng.gauss(0, sigma), rng.gauss(0, sigma)
+            )
+            lines.append(f"{occasion},0,0xc6f9,0,0,{rb},{value.real:.4f},{value.imag:.4f}")
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+
+
+def _band(path, rbs):
+    got, signal_db, noise_db, _ = interference.csi_rb_signal_noise(path, "c6f9")
+    pick = [i for i, rb in enumerate(got) if rb in rbs]
+    return sum(signal_db[i] for i in pick) / len(pick), sum(noise_db[i] for i in pick) / len(pick)
+
+
+def test_signal_follows_the_ue_power_noise_follows_the_receiver(tmp_path):
+    """UE power +3 dB (power control) and noise +10 dB on RBs 20-39 (emission): each shows in its own term."""
+    base, during = tmp_path / "base.csv.gz", tmp_path / "during.csv.gz"
+    _csi_receiver(base)
+    _csi_receiver(during, ue_gain_db=3.0, noise_db_per_rb={rb: 10.0 for rb in range(20, 40)})
+    out_base, out_during = _band(base, range(2, 18)), _band(during, range(2, 18))
+    in_base, in_during = _band(base, range(23, 38)), _band(during, range(23, 38))
+    assert out_during[0] - out_base[0] == pytest.approx(3, abs=0.3)  # signal: the UE power, everywhere
+    assert in_during[0] - in_base[0] == pytest.approx(3, abs=0.6)
+    assert out_during[1] - out_base[1] == pytest.approx(0, abs=0.3)  # noise: only where emitted
+    assert in_during[1] - in_base[1] == pytest.approx(10, abs=0.5)
+    snr_out = (out_during[0] - out_during[1]) - (out_base[0] - out_base[1])
+    assert snr_out == pytest.approx(3, abs=0.4)  # the SNR out of the emission rises with the UE power
+
+
+def test_timing_offset_is_not_noise(tmp_path):
+    """A timing offset turns the phase linearly across the RBs: removed before the second difference."""
+    still, late = tmp_path / "still.csv.gz", tmp_path / "late.csv.gz"
+    _csi_receiver(still)
+    _csi_receiver(late, delay_ns=400)  # 52° per RB
+    assert _band(late, range(2, 38))[1] == pytest.approx(_band(still, range(2, 38))[1], abs=0.3)
+
+
+def test_csi_rb_snr_ignores_a_scale_of_the_estimates(tmp_path):
     flat, scaled = tmp_path / "flat.csv.gz", tmp_path / "scaled.csv.gz"
     _csi_file(flat, [10.0] * 30)
-    _csi_file(scaled, [10.0] * 30, gains=(1.0, 3.0, 0.3))  # UE power control: |H|² moves by ±10 dB
-    flat_snr, scaled_snr = interference.csi_rb_snr(flat)[1], interference.csi_rb_snr(scaled)[1]
-    assert sum(scaled_snr) / len(scaled_snr) == pytest.approx(10, abs=0.3)
+    _csi_file(scaled, [10.0] * 30, gains=(1.0, 3.0, 0.3))  # signal and noise scaled together (estimate normalization)
+    flat_snr, scaled_snr = interference.csi_rb_snr(flat, "c6f9")[1], interference.csi_rb_snr(scaled, "c6f9")[1]
     assert sum(flat_snr) / len(flat_snr) == pytest.approx(10, abs=0.3)
     assert scaled_snr == pytest.approx(flat_snr, abs=1)
+
+
+def test_noise_rise_and_band_means():
+    baseline = {rb: 0.0 for rb in range(20)}
+    recovery = {rb: 1.0 for rb in range(20)}
+    during = {rb: 1.0 for rb in range(20)} | {rb: 9.0 for rb in range(8, 12)}
+    rise = interference.noise_rise(baseline, during, recovery, smooth_rbs=1)
+    assert rise[0] == 0 and rise[9] == pytest.approx(8)  # against the highest reference
+    means = interference.band_means(rise, range(8, 12))
+    assert means == {"in": pytest.approx(8), "out": pytest.approx(0)}
+    edged = interference.band_means({rb: float(rb) for rb in range(20)}, range(8, 12), edge_rbs=1)
+    # RBs 7, 8 and 11, 12 are edges: in = 9, 10; out = 0-6, 13-19
+    assert edged["in"] == pytest.approx(9.5) and edged["out"] == pytest.approx(
+        (sum(range(7)) + sum(range(13, 20))) / 14
+    )
 
 
 def test_snr_change_against_both_references():
