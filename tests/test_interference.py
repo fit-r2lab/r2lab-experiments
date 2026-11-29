@@ -219,6 +219,19 @@ def test_noise_on_a_server_runs_through_its_ssh(monkeypatch, tmp_path):
     assert "--args product=n320,serial=31B3A77" in remote[2] and remote[2].endswith(" -v")
 
 
+def test_power_n3xx_off_exits_1(monkeypatch):
+    """rhubarbe pdu off exits with code 1 once the outlet is off (2026-11-29): the printed state decides."""
+    output = "Doing a soft TURN OFF on device n320\npdu2 chain-0@outlet-2 (n320): OFF\n"
+
+    async def fake_run(args, timeout):
+        raise RuntimeError(f"exit code 1: {args[-1]}\n{output}")
+
+    monkeypatch.setattr(interference, "_run", fake_run)
+    assert asyncio.run(interference.power_n3xx("s", "n320", on=False)) == output
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        asyncio.run(interference.power_n3xx("s", "n320", on=True))
+
+
 def test_power_n3xx_and_wait_usrp(monkeypatch):
     calls = []
 
@@ -486,9 +499,57 @@ def test_find_n3xx_args_tries_the_other_address(monkeypatch, working, probed):
 
 
 def test_find_n3xx_args_fails_at_both_addresses(monkeypatch):
+    calls = []
+
     async def run(args, timeout):
+        calls.append(args)
         raise RuntimeError("Connection refused")
 
+    async def sleep(seconds):
+        calls.append(seconds)
+
     monkeypatch.setattr(interference, "_run", run)
-    with pytest.raises(RuntimeError, match="no address creates the RFNoC graph"):
-        asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n300"))
+    monkeypatch.setattr(interference.asyncio, "sleep", sleep)
+    with pytest.raises(RuntimeError, match="no address creates the RFNoC graph in 3 rounds"):
+        asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n300", rounds=3, pause=60))
+    assert [c for c in calls if c == 60] == [60, 60] and len(calls) == 3 * 2 + 2
+
+
+def test_find_n3xx_args_waits_for_the_data_links(monkeypatch):
+    """Right after the device starts, both addresses fail; one works a round later (2026-11-29, aw2s notebook)."""
+    probes = []
+
+    async def run(args, timeout):
+        probes.append(args[-1].split("addr=")[1].split(",")[0])
+        if len(probes) < 4:
+            raise RuntimeError("Timed out getting recv buff for management transaction")
+        return "probe ok"
+
+    async def sleep(seconds):
+        pass
+
+    monkeypatch.setattr(interference, "_run", run)
+    monkeypatch.setattr(interference.asyncio, "sleep", sleep)
+    args = asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n320"))
+    assert probes == ["192.168.235.105", "192.168.235.106", "192.168.235.105", "192.168.235.106"]
+    assert args == interference.n3xx_args("n320", "192.168.235.106")
+
+
+def test_restart_n3xx(monkeypatch):
+    commands = []
+
+    async def run(args, timeout):
+        commands.append(args[-1])
+        return f"{args[-1]}\n"
+
+    async def sleep(seconds):
+        commands.append(seconds)
+
+    monkeypatch.setattr(interference, "_run", run)
+    monkeypatch.setattr(interference.asyncio, "sleep", sleep)
+    asyncio.run(interference.restart_n3xx("s", "n320", off_seconds=20))
+    assert [c if isinstance(c, int) else c.split()[-3:] for c in commands] == [
+        ["pdu", "off", "n320"],
+        20,
+        ["pdu", "on", "n320"],
+    ]
