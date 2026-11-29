@@ -56,6 +56,7 @@ __all__ = [
     "restart_n3xx",
     "section_windows",
     "spectrum_snapshot",
+    "ue_sections",
     "wait_usrp",
 ]
 
@@ -674,17 +675,31 @@ def prometheus_section_means(
 
 def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
     """
-    Series whose name contains pattern (case ignored), for one UE: with rnti, a series of another RNTI is left out
-    (series without rnti label, such as the cell I0, are kept).
+    Series whose name contains pattern (case ignored), for one UE: the series of that RNTI, and the series without
+    RNTI label (cell series, such as the I0). Without rnti (iperf UE unknown), only the cell series: the series of
+    several UEs are never mixed.
     """
     found = []
     for name in names:
         if pattern.lower() not in name.lower():
             continue
-        if rnti and "rnti=" in name and not re.search(rf"rnti={re.escape(rnti)}[,}}]", name):
+        if "rnti=" in name and not (rnti and re.search(rf"rnti={re.escape(rnti)}[,}}]", name)):
             continue
         found.append(name)
     return sorted(found)
+
+
+def ue_sections(means: dict[str, dict[str, float]], rnti: str, direction: str) -> list[str]:
+    """
+    Kinds of the sections of a transfer (``baseline``, ``interference``, ``recovery``) where the UE of this RNTI has
+    series, from ``prometheus_section_means``. A UE that attaches again gets a new RNTI: a section missing here
+    is not of the same UE.
+    """
+    kinds = set()
+    for name, per_section in means.items():
+        if re.search(rf"rnti={re.escape(rnti)}[,}}]", name):
+            kinds |= {s.split("_", 1)[1] for s in per_section if s.startswith(f"{direction}_")}
+    return [kind for kind in ("baseline", "interference", "recovery") if kind in kinds]
 
 
 def prometheus_series(

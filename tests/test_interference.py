@@ -456,11 +456,24 @@ def test_select_series_for_one_ue():
         "ran_i0_noise_offset_db:oai_gnb_l1_i0_noise_offset_db",
     ]
     assert interference.select_series(names, "UL_MCS", "c6f9") == ["ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}"]
-    assert len(interference.select_series(names, "ul_mcs")) == 2
+    assert interference.select_series(names, "ul_mcs") == []  # iperf UE unknown: UEs are never mixed
+    assert interference.select_series(names, "i0_noise") == [names[2]]
     assert interference.select_series(names, "i0_noise", "c6f9") == [names[2]]  # a cell series is kept
     # an RNTI that begins another one (decimal labels of srsRAN) selects its own series only
     decimal = ["derived:ue_ul_bler{rnti=1792}", "derived:ue_ul_bler{rnti=17927}"]
     assert interference.select_series(decimal, "ul_bler", "1792") == [decimal[0]]
+
+
+def test_ue_sections():
+    """The iperf UE attached again during the emission: its RNTI has no series in the following sections."""
+    means = {
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=c6f9}": {"uplink_baseline": 13.0, "uplink_interference": 9.0},
+        "ran_ul_mcs:oai_gnb_mac_ul_mcs{rnti=d001}": {"uplink_interference": 4.0, "uplink_recovery": 12.0},
+        "ran_i0_noise_offset_db:oai_gnb_l1_i0_noise_offset_db": {"uplink_recovery": -12.0},
+        "ran_dl_mcs:oai_gnb_mac_dl_mcs{rnti=c6f9}": {"downlink_recovery": 20.0},
+    }
+    assert interference.ue_sections(means, "c6f9", "uplink") == ["baseline", "interference"]
+    assert interference.ue_sections(means, "c6f", "uplink") == []
 
 
 def test_prometheus_series_and_section_throughput(tmp_path):
