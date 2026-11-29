@@ -56,6 +56,7 @@ __all__ = [
     "restart_n3xx",
     "section_windows",
     "spectrum_snapshot",
+    "ue_sections",
     "wait_usrp",
 ]
 
@@ -601,11 +602,51 @@ def section_windows(run_directory: str | Path) -> dict[str, tuple[float, float]]
     }
 
 
-def _series_name(row: dict[str, str]) -> str:
+def _series_name(query: str, metric: dict[str, str]) -> str:
     """Name of an exported Prometheus series: query, metric name and its rnti/ue_name/imsi labels when present."""
-    metric = json.loads(row.get("metric_json") or "{}")
     label = ",".join(f"{k}={metric[k]}" for k in ("rnti", "ue_name", "imsi") if metric.get(k))
-    return f"{row['query_name']}:{metric.get('__name__', '')}" + (f"{{{label}}}" if label else "")
+    return f"{query}:{metric.get('__name__', '')}" + (f"{{{label}}}" if label else "")
+
+
+# Series derived from the srsRAN/OCUDU metrics, under the names of the OAI ones: the notebooks select both by the
+# same words ("ul_goodput", "ul_bler"...).
+DERIVED_QUERY = "derived"
+
+
+def _prometheus_points(run_directory: str | Path) -> Iterable[tuple[str, dict[str, str], float, float]]:
+    """
+    Points of the exported Prometheus series: (query name, metric labels, epoch, value), and the points derived from
+    the srsRAN/OCUDU metrics, of query ``derived``:
+
+    - ``ue_ul_goodput_mbps``/``ue_dl_goodput_mbps``: ``ue_ul_brate``/``ue_dl_brate`` (bit/s) in Mbit/s;
+    - ``ue_ul_bler``/``ue_dl_bler``: ``nof_nok / (nof_ok + nof_nok)`` of the same UE and time, when it transmitted.
+    """
+    transmissions: dict[tuple[str, str, float], dict[str, float]] = {}
+    labels_of: dict[str, dict[str, str]] = {}
+    with (Path(run_directory) / "prometheus_timeseries.csv").open(newline="") as fp:
+        for row in csv.DictReader(fp):
+            metric = json.loads(row.get("metric_json") or "{}")
+            try:
+                t, value = float(row["timestamp"]), float(row["value"])
+            except ValueError:
+                continue
+            yield row["query_name"], metric, t, value
+            name = metric.get("__name__", "")
+            match = re.fullmatch(r"ue_(ul|dl)_(brate|nof_ok|nof_nok)", name)
+            if not match:
+                continue
+            link, kind = match.groups()
+            labels = {k: v for k, v in metric.items() if k != "__name__"}
+            if kind == "brate":
+                yield DERIVED_QUERY, {**labels, "__name__": f"ue_{link}_goodput_mbps"}, t, value / 1e6
+                continue
+            key = json.dumps(labels, sort_keys=True)
+            labels_of[key] = labels
+            transmissions.setdefault((link, key, t), {})[kind] = value
+    for (link, key, t), counts in sorted(transmissions.items()):
+        ok, nok = counts.get("nof_ok"), counts.get("nof_nok")
+        if ok is not None and nok is not None and ok + nok > 0:
+            yield DERIVED_QUERY, {**labels_of[key], "__name__": f"ue_{link}_bler"}, t, nok / (ok + nok)
 
 
 def prometheus_section_means(
@@ -620,36 +661,45 @@ def prometheus_section_means(
     names = set(query_names) if query_names is not None else None
     words = [w.strip().lower() for w in metric_filter.split(",") if w.strip()]
     sums: dict[str, dict[str, list[float]]] = {}
-    with (Path(run_directory) / "prometheus_timeseries.csv").open(newline="") as fp:
-        for row in csv.DictReader(fp):
-            if names is not None and row["query_name"] not in names:
-                continue
-            series = _series_name(row)
-            if words and not any(w in series.lower() for w in words):
-                continue
-            try:
-                t, value = float(row["timestamp"]), float(row["value"])
-            except ValueError:
-                continue
-            for section, (start, end) in windows.items():
-                if start <= t <= end:
-                    sums.setdefault(series, {}).setdefault(section, []).append(value)
+    for query, metric, t, value in _prometheus_points(run_directory):
+        if names is not None and query not in names:
+            continue
+        series = _series_name(query, metric)
+        if words and not any(w in series.lower() for w in words):
+            continue
+        for section, (start, end) in windows.items():
+            if start <= t <= end:
+                sums.setdefault(series, {}).setdefault(section, []).append(value)
     return {s: {sec: sum(v) / len(v) for sec, v in per.items() if v} for s, per in sorted(sums.items())}
 
 
 def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
     """
-    Series whose name contains pattern (case ignored), for one UE: with rnti, a series of another RNTI is left out
-    (series without rnti label, such as the cell I0, are kept).
+    Series whose name contains pattern (case ignored), for one UE: the series of that RNTI, and the series without
+    RNTI label (cell series, such as the I0). Without rnti (iperf UE unknown), only the cell series: the series of
+    several UEs are never mixed.
     """
     found = []
     for name in names:
         if pattern.lower() not in name.lower():
             continue
-        if rnti and "rnti=" in name and f"rnti={rnti}" not in name:
+        if "rnti=" in name and not (rnti and re.search(rf"rnti={re.escape(rnti)}[,}}]", name)):
             continue
         found.append(name)
     return sorted(found)
+
+
+def ue_sections(means: dict[str, dict[str, float]], rnti: str, direction: str) -> list[str]:
+    """
+    Kinds of the sections of a transfer (``baseline``, ``interference``, ``recovery``) where the UE of this RNTI has
+    series, from ``prometheus_section_means``. A UE that attaches again gets a new RNTI: a section missing here
+    is not of the same UE.
+    """
+    kinds = set()
+    for name, per_section in means.items():
+        if re.search(rf"rnti={re.escape(rnti)}[,}}]", name):
+            kinds |= {s.split("_", 1)[1] for s in per_section if s.startswith(f"{direction}_")}
+    return [kind for kind in ("baseline", "interference", "recovery") if kind in kinds]
 
 
 def prometheus_series(
@@ -657,15 +707,10 @@ def prometheus_series(
 ) -> dict[str, tuple[list[float], list[float]]]:
     """Time series of the exported Prometheus series selected as in ``select_series``: {series: (epochs, values)}."""
     points: dict[str, list[tuple[float, float]]] = {}
-    with (Path(run_directory) / "prometheus_timeseries.csv").open(newline="") as fp:
-        for row in csv.DictReader(fp):
-            name = _series_name(row)
-            if not select_series([name], pattern, rnti):
-                continue
-            try:
-                points.setdefault(name, []).append((float(row["timestamp"]), float(row["value"])))
-            except ValueError:
-                continue
+    for query, metric, t, value in _prometheus_points(run_directory):
+        name = _series_name(query, metric)
+        if select_series([name], pattern, rnti):
+            points.setdefault(name, []).append((t, value))
     series = {}
     for name, values in sorted(points.items()):
         values.sort()
@@ -759,8 +804,8 @@ def csi_rb_power(path: str | Path) -> tuple[list[int], list[float], int]:
 def traffic_rnti(means: dict[str, dict[str, float]], direction: str) -> str | None:
     """
     RNTI (hexadecimal, without 0x) of the UE with the highest MAC goodput in the ``<direction>_baseline`` section,
-    from ``prometheus_section_means``: the iperf UE, among the UEs of the room attached without traffic. None when
-    no series has a per-RNTI goodput (OCUDU queries).
+    from ``prometheus_section_means``: the iperf UE, among the UEs of the room attached without traffic (OCUDU: the
+    goodput derived from ``ue_<link>_brate``). None when no series has a per-RNTI goodput.
     """
     word = "ul_goodput" if direction == "uplink" else "dl_goodput"
     best = None
