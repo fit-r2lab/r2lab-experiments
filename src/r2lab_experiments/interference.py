@@ -53,6 +53,7 @@ __all__ = [
     "power_off_fit_node",
     "prepare_fit_node",
     "prometheus_section_means",
+    "restart_n3xx",
     "section_windows",
     "spectrum_snapshot",
     "wait_usrp",
@@ -204,6 +205,16 @@ async def power_n3xx(slice_name: str, usrp: str, *, on: bool) -> str:
     return await _run(gateway_command(slice_name, f"rhubarbe pdu {'on' if on else 'off'} {usrp}"), 120)
 
 
+async def restart_n3xx(slice_name: str, usrp: str, *, off_seconds: float = 20) -> str:
+    """
+    Power an R2Lab N300/N320 off, then on: a device left on by a previous run keeps the state of that run, and a
+    power on alone does nothing to a device already on.
+    """
+    output = await power_n3xx(slice_name, usrp, on=False)
+    await asyncio.sleep(off_seconds)
+    return output + await power_n3xx(slice_name, usrp, on=True)
+
+
 async def wait_usrp(ssh: list[str], usrp_args: str, *, timeout: float = 600, period: float = 15) -> str:
     """Wait until ``uhd_find_devices`` (UHD 4.7) finds the USRP from the host of ``ssh``; return its output."""
     command = f"{UHD_ENVIRONMENT} uhd_find_devices --args {shlex.quote(usrp_args)}"
@@ -222,22 +233,29 @@ def n3xx_args(usrp: str, address: str) -> str:
     return re.sub(r"(?<=addr=)[0-9.]+", address, N3XX_USRPS[usrp])
 
 
-async def find_n3xx_args(ssh: list[str], usrp: str, *, timeout: float = 180) -> str:
+async def find_n3xx_args(ssh: list[str], usrp: str, *, timeout: float = 180, rounds: int = 4, pause: float = 60) -> str:
     """
     UHD arguments of the N300/N320 at the address where it works from the host of ``ssh``, as 5g_ansible retries the
     other address of the device. ``uhd_find_devices`` finds the device at both addresses, but only one carries its
     data: ``uhd_usrp_probe`` creates the RFNoC graph, as ``uhd_siggen`` does ("Failure to create rfnoc_graph",
     "Connection refused" at the other address). Tries the addresses of ``N3XX_ADDRESSES`` in turn.
+
+    The device answers ``uhd_find_devices`` before its data links are up: right after it starts, the RFNoC graph
+    fails at both addresses ("Connection refused", "Timed out getting recv buff for management transaction").
+    The addresses are tried again for ``rounds`` rounds, ``pause`` seconds apart.
     """
     errors = []
-    for address in N3XX_ADDRESSES[usrp]:
-        args = n3xx_args(usrp, address)
-        try:
-            await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(args)}"], timeout)
-            return args
-        except RuntimeError as exc:
-            errors.append(f"{address}: {str(exc)[-600:]}")
-    raise RuntimeError(f"{usrp}: no address creates the RFNoC graph\n" + "\n".join(errors))
+    for round_ in range(1, rounds + 1):
+        for address in N3XX_ADDRESSES[usrp]:
+            args = n3xx_args(usrp, address)
+            try:
+                await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(args)}"], timeout)
+                return args
+            except RuntimeError as exc:
+                errors.append(f"round {round_}, {address}: {str(exc)[-600:]}")
+        if round_ < rounds:
+            await asyncio.sleep(pause)
+    raise RuntimeError(f"{usrp}: no address creates the RFNoC graph in {rounds} rounds\n" + "\n".join(errors[-2:]))
 
 
 async def power_off_fit_node(slice_name: str, fit_number: int) -> str:
