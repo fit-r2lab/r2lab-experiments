@@ -451,6 +451,17 @@ def test_csi_rb_snr_ignores_a_scale_of_the_estimates(tmp_path):
     assert scaled_snr == pytest.approx(flat_snr, abs=1)
 
 
+def test_unreliable_rbs():
+    """RBs of low SNR in a section without emission: left out, whatever the interference section shows."""
+    snr = {
+        "baseline": {1: 18.0, 2: -12.0, 3: 17.0},
+        "interference": {1: 8.0, 2: 9.0, 3: 2.0},
+        "recovery": {1: 17.0, 2: 15.0, 3: 1.0},
+    }
+    assert interference.unreliable_rbs(snr) == {2, 3}
+    assert interference.unreliable_rbs(snr, min_snr_db=-20) == set()
+
+
 def test_noise_rise_and_band_means():
     baseline = {rb: 0.0 for rb in range(20)}
     recovery = {rb: 1.0 for rb in range(20)}

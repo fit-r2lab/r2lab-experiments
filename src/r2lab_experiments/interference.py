@@ -984,6 +984,16 @@ def band_means(values: dict[int, float], emission_rbs: Iterable[int], *, edge_rb
     return {k: sum(v) / len(v) if v else None for k, v in groups.items()}
 
 
+def unreliable_rbs(snr: dict[str, dict[int, float]], *, min_snr_db: float = 3.0) -> set[int]:
+    """
+    RBs whose SRS estimate cannot be read: an SNR (dB, per RB) below min_snr_db in one of the sections without
+    emission (``baseline``, ``recovery``) of ``snr`` ({section kind: {RB: SNR}}). There the noise term holds more
+    than the noise (a channel that varies fast between RBs, other transmissions on these RBs), in every section:
+    its changes do not tell the emission.
+    """
+    return {rb for kind in ("baseline", "recovery") for rb, value in snr.get(kind, {}).items() if value < min_snr_db}
+
+
 def snr_fluctuation_db(baseline: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5) -> float:
     """
     Fluctuation (dB) of a quantity per RB (SNR, noise) between two sections without emission, the baseline and the
