@@ -675,6 +675,36 @@ def prometheus_section_means(
     return {s: {sec: sum(v) / len(v) for sec, v in per.items() if v} for s, per in sorted(sums.items())}
 
 
+def i0_contrast(
+    run_directory: str | Path, emission_rbs: Iterable[int], *, edge_rbs: int = 0, query: str = "ran_i0_noise_offset_db"
+) -> dict[str, float]:
+    """
+    Per section, mean I0 of the emitted RBs minus that of the RBs away from them (dB), from the I0 of each PRB that
+    the gNB exports (``prb_index`` label). OAI exports the I0 of each PRB minus its mean over the carrier, not its
+    level: the mean of these offsets changes with the share of the carrier the emission covers, and can fall while the
+    noise rises. Their contrast between the emitted RBs and the others shows the emission. RBs within edge_rbs of the
+    emission are left out; empty without such series, or when the emission covers the whole carrier.
+    """
+    emitted = set(emission_rbs)
+    windows = section_windows(run_directory)
+    sums: dict[str, dict[bool, list[float]]] = {}
+    for name, metric, t, value in _prometheus_points(run_directory):
+        if name != query or "prb_index" not in metric:
+            continue
+        prb = int(metric["prb_index"])
+        inside = prb in emitted
+        if not inside and any(abs(prb - rb) <= edge_rbs for rb in emitted):
+            continue
+        for section, (start, end) in windows.items():
+            if start <= t <= end:
+                sums.setdefault(section, {True: [], False: []})[inside].append(value)
+    return {
+        section: sum(v[True]) / len(v[True]) - sum(v[False]) / len(v[False])
+        for section, v in sums.items()
+        if v[True] and v[False]
+    }
+
+
 def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
     """
     Series whose name contains pattern (case ignored), for one UE: the series of that RNTI, and the series without

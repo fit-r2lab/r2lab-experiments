@@ -790,3 +790,22 @@ def test_csi_rb_stats_bursts_left_out(tmp_path):
     _, mean_db, _, rows = interference.csi_rb_stats(path, "c6f9", burst_db=10)
     assert rows == 49 * 4 and mean_db == pytest.approx([40.0] * 4)
     assert interference.csi_rb_stats(path, "c6f9")[1][0] > 52
+
+
+def test_i0_contrast(tmp_path):
+    """The exported I0 is an offset from its mean over the carrier: the contrast in / out of the emission shows it."""
+    windows = [
+        {"name": "uplink_baseline", "level": "section", "start_epoch": 0, "end_epoch": 10},
+        {"name": "uplink_interference", "level": "section", "start_epoch": 20, "end_epoch": 30},
+    ]
+    (tmp_path / "timeline_summary.json").write_text(json.dumps({"windows": windows}))
+    rows = ["query_name,query,timestamp,value,metric_json"]
+    for t, rise in ((5, 0.0), (25, 10.0)):
+        levels = {prb: (rise if 40 <= prb < 90 else 0.0) for prb in range(100)}
+        mean = sum(levels.values()) / len(levels)
+        for prb, level in levels.items():
+            metric = json.dumps({"__name__": "oai_gnb_l1_i0_noise_offset_db", "prb_index": str(prb)}).replace('"', '""')
+            rows.append(f'ran_i0_noise_offset_db,q,{t},{level - mean},"{metric}"')
+    (tmp_path / "prometheus_timeseries.csv").write_text("\n".join(rows) + "\n")
+    contrast = interference.i0_contrast(tmp_path, range(40, 90), edge_rbs=2)
+    assert contrast == pytest.approx({"uplink_baseline": 0.0, "uplink_interference": 10.0})
