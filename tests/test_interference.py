@@ -747,3 +747,46 @@ def test_csi_window_and_bursts_left_out(tmp_path):
     assert max(noise_db) == pytest.approx(10 * math.log10(4 / 1.5 * 1), abs=0.1)  # second difference of ±1: 4
     _, _, all_db, _ = interference.csi_rb_signal_noise(path, "c6f9")
     assert max(all_db) > max(noise_db) + 20  # without them, the noisy batch and the burst dominate
+
+
+def test_signal_following_noise():
+    """A noise term at signal - 35 dB: fitted from the UE power change, None when the UE power does not move."""
+    rbs = range(60)
+    signal = {rb: 60 + 8 * math.sin(rb / 7) for rb in rbs}  # frequency selective channel
+    thermal = {rb: 32.0 for rb in rbs}
+    k = 10 ** (-35 / 10)
+    noise_of = lambda s: {rb: 10 * math.log10(10 ** (thermal[rb] / 10) + k * 10 ** (s[rb] / 10)) for rb in rbs}
+    louder = {rb: value + 7 for rb, value in signal.items()}  # power control: UE +7 dB
+    fitted = interference.signal_following_noise(louder, noise_of(louder), signal, noise_of(signal), rbs)
+    assert 10 * math.log10(fitted) == pytest.approx(-35, abs=0.01)
+    rest = interference.remove_signal_following(noise_of(louder), louder, signal, fitted)
+    assert all(abs(rest[rb] - noise_of(signal)[rb]) < 0.01 for rb in rbs)
+    assert interference.signal_following_noise(signal, noise_of(signal), signal, noise_of(signal), rbs) is None
+
+
+def test_csi_section_windows_margin(tmp_path):
+    """Sections narrowed by the margin, by a quarter of a short section at most."""
+    windows = [
+        {"name": "uplink_baseline", "level": "section", "start_epoch": 100.0, "end_epoch": 140.0},
+        {"name": "uplink_interference", "level": "section", "start_epoch": 141.0, "end_epoch": 143.0},
+        {"name": "interference", "level": "campaign", "start_epoch": 90.0, "end_epoch": 200.0},
+    ]
+    (tmp_path / "csi_windows.json").write_text(json.dumps({"windows": windows}))
+    assert interference.csi_section_windows(tmp_path) == {
+        "uplink_baseline": (101.0, 139.0),
+        "uplink_interference": (141.5, 142.5),
+    }
+    assert interference.csi_section_windows(tmp_path / "missing") == {}
+
+
+def test_csi_rb_stats_bursts_left_out(tmp_path):
+    """A burst occasion 40 dB above the others does not raise the mean |H|²."""
+    lines = [CSI_HEADER.rstrip("\n")]
+    for frame in range(50):
+        amplitude = 10000 if frame == 7 else 100
+        lines += [f"{frame},14,0xc6f9,0,0,{rb},{amplitude},0" for rb in range(4)]
+    path = tmp_path / "csi.csv"
+    path.write_text("\n".join(lines) + "\n")
+    _, mean_db, _, rows = interference.csi_rb_stats(path, "c6f9", burst_db=10)
+    assert rows == 49 * 4 and mean_db == pytest.approx([40.0] * 4)
+    assert interference.csi_rb_stats(path, "c6f9")[1][0] > 52
