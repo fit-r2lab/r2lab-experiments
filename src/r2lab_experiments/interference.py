@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "CSI_INT16_LIMIT",
     "FIT_USRPS",
     "N3XX_ADDRESSES",
     "N3XX_USRPS",
@@ -860,7 +861,13 @@ def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], 
     return rbs, mean_db, std_db, rows
 
 
-def csi_rb_signal_noise(path: str | Path, rnti: str) -> tuple[list[int], list[float], list[float], int]:
+# Largest magnitude of the real and imaginary parts of an int16 channel estimate (OAI saturates them there)
+CSI_INT16_LIMIT = 32767
+
+
+def csi_rb_signal_noise(
+    path: str | Path, rnti: str, *, stats: dict[str, int] | None = None
+) -> tuple[list[int], list[float], list[float], int]:
     """
     Signal and noise power per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz``
     cut), for one UE (``rnti``, hexadecimal with or without 0x), in dB of the units of the estimates.
@@ -873,15 +880,25 @@ def csi_rb_signal_noise(path: str | Path, rnti: str) -> tuple[list[int], list[fl
     ``N = E|e|² / 1.5`` and signal ``E|Ĥ|² - N``. The signal follows the power of the UE (power control), the noise
     follows what the receiver gets besides the UE (thermal noise, interference). RBs without estimate, the edges, and
     the RBs where the noise exceeds the estimate are left out. Returns (RBs, signal dB, noise dB, estimates used).
+
+    With ``stats`` (a dict), also counts the values of the UE (``values``), those within 3 dB of the int16 limit of
+    the estimates (``near_limit``: magnitude |Ĥ| at least 32767 / √2), those at the limit (``at_limit``: one part
+    at ±32767 or -32768) and the largest part (``largest``), and keeps the mean signal and noise power of each
+    occasion with its receive antenna (``occasions``: (antenna, power, noise)), for ``noise_signal_slope``.
     """
     want = int(rnti, 16)
     power: dict[int, float] = {}
     noise: dict[int, float] = {}
     count: dict[int, int] = {}
     used = 0
+    values = near_limit = at_limit = largest = 0
+    near = CSI_INT16_LIMIT**2 / 2  # |Ĥ|² of a magnitude 3 dB below the int16 limit
+    occasions: list[tuple[int, float, float]] = []
 
-    def flush(h: dict[int, complex]) -> None:
+    def flush(h: dict[int, complex], antenna: int) -> None:
         nonlocal used
+        occasion_power = occasion_noise = 0.0
+        occasion_rbs = 0
         turn = sum((h[rb + 1] * h[rb].conjugate() for rb in h if rb + 1 in h), 0j)
         if turn:  # linear phase across the RBs (timing offset): removed
             step = turn / abs(turn)
@@ -893,6 +910,11 @@ def csi_rb_signal_noise(path: str | Path, rnti: str) -> tuple[list[int], list[fl
                 noise[rb] = noise.get(rb, 0.0) + abs(error) ** 2 / 1.5
                 count[rb] = count.get(rb, 0) + 1
                 used += 1
+                occasion_power += abs(value) ** 2
+                occasion_noise += abs(error) ** 2 / 1.5
+                occasion_rbs += 1
+        if stats is not None and occasion_rbs and occasion_noise:
+            occasions.append((antenna, occasion_power / occasion_rbs, occasion_noise / occasion_rbs))
 
     columns = None
     occasion, estimates = None, {}
@@ -916,15 +938,46 @@ def csi_rb_signal_noise(path: str | Path, rnti: str) -> tuple[list[int], list[fl
             except (ValueError, IndexError):
                 continue
             if key != occasion:  # the rows of an occasion are contiguous in the file
-                flush(estimates)
+                if occasion is not None:
+                    flush(estimates, int(occasion[3]))
                 occasion, estimates = key, {}
             if value:
                 estimates[index] = value
-    flush(estimates)
+                values += 1
+                part = max(abs(value.real), abs(value.imag))
+                largest = max(largest, part)
+                near_limit += abs(value) ** 2 >= near
+                at_limit += part >= CSI_INT16_LIMIT
+    if occasion is not None:
+        flush(estimates, int(occasion[3]))
+    if stats is not None:
+        stats.update(values=values, near_limit=near_limit, at_limit=at_limit, largest=int(largest), occasions=occasions)
     rbs = sorted(rb for rb in power if 0 < noise[rb] < power[rb])
     signal_db = [10 * math.log10((power[rb] - noise[rb]) / count[rb]) for rb in rbs]
     noise_db = [10 * math.log10(noise[rb] / count[rb]) for rb in rbs]
     return rbs, signal_db, noise_db, used
+
+
+def noise_signal_slope(occasions: list[tuple[int, float, float]], *, min_spread_db: float = 1.0) -> float | None:
+    """
+    How the noise term of the estimates follows their power from one SRS occasion to the next (``occasions`` of the
+    ``stats`` of ``csi_rb_signal_noise``): slope of the noise (dB) against the power (dB), per receive antenna,
+    median over the antennas. Near 0, the noise does not depend on the signal: the noise of the receiver. Near 1, it
+    is proportional to the signal (precision of the estimate). Above 1, it grows faster than the signal: the
+    estimates are clipped. None when the power of the occasions varies by less than min_spread_db.
+    """
+    slopes = []
+    for antenna in sorted({a for a, _, _ in occasions}):
+        points = [(10 * math.log10(p), 10 * math.log10(n)) for a, p, n in occasions if a == antenna and p > 0 and n > 0]
+        if len(points) < 20:
+            continue
+        mean_x = sum(x for x, _ in points) / len(points)
+        mean_y = sum(y for _, y in points) / len(points)
+        var_x = sum((x - mean_x) ** 2 for x, _ in points) / len(points)
+        if math.sqrt(var_x) < min_spread_db:
+            continue
+        slopes.append(sum((x - mean_x) * (y - mean_y) for x, y in points) / len(points) / var_x)
+    return sorted(slopes)[len(slopes) // 2] if slopes else None
 
 
 def csi_rb_snr(path: str | Path, rnti: str) -> tuple[list[int], list[float], int]:

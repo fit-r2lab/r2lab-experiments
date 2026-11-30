@@ -462,6 +462,37 @@ def test_unreliable_rbs():
     assert interference.unreliable_rbs(snr, min_snr_db=-20) == set()
 
 
+def test_csi_values_near_the_int16_limit(tmp_path):
+    """Values within 3 dB of the int16 limit are counted: their noise term is clipping, not noise."""
+    lines = [CSI_HEADER.rstrip("\n")]
+    for occasion in range(4):
+        for rb in range(10):
+            value = (20000, 15000) if occasion == 0 and rb < 5 else (15000, 1000)  # 5 values of 40 near the limit
+            lines.append(f"{occasion},0,0xc6f9,0,0,{rb},{value[0]},{value[1]}")
+    path = tmp_path / "csi.csv.gz"
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+    stats = {}
+    interference.csi_rb_signal_noise(path, "c6f9", stats=stats)
+    assert {k: stats[k] for k in ("values", "near_limit", "at_limit", "largest")} == {
+        "values": 40,
+        "near_limit": 5,
+        "at_limit": 0,
+        "largest": 20000,
+    }
+    assert {a for a, _, _ in stats["occasions"]} == {0}  # occasions without noise term (flat estimates) left out
+
+
+def test_noise_signal_slope():
+    """Receiver noise: flat against the power of the occasions. Clipping: grows faster than the power."""
+    powers = [10 ** (db / 10) for db in range(70, 90)]  # occasions over 20 dB of UE power
+    thermal = [(antenna, p, 1e5) for antenna in range(2) for p in powers]
+    clipped = [(antenna, p, 1e5 * (p / powers[0]) ** 2) for antenna in range(2) for p in powers]
+    assert interference.noise_signal_slope(thermal) == pytest.approx(0)
+    assert interference.noise_signal_slope(clipped) == pytest.approx(2)
+    assert interference.noise_signal_slope([(0, 1e8, 1e5)] * 30) is None  # no power spread: no slope
+
+
 def test_noise_rise_and_band_means():
     baseline = {rb: 0.0 for rb in range(20)}
     recovery = {rb: 1.0 for rb in range(20)}
