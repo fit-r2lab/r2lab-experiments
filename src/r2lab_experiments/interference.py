@@ -20,6 +20,7 @@ section) and post the interference windows as Grafana annotations.
 
 import asyncio
 import base64
+import calendar
 import csv
 import gzip
 import json
@@ -817,36 +818,24 @@ def traffic_rnti(means: dict[str, dict[str, float]], direction: str) -> str | No
     return best[1] if best else None
 
 
-def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], list[float], list[float], int]:
+def csi_rb_stats(
+    path: str | Path, rnti: str | None = None, *, window: tuple[float, float] | None = None
+) -> tuple[list[int], list[float], list[float], int]:
     """
     Per RB of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), over the rows of one UE (``rnti``, hexadecimal
     with or without 0x) or of all UEs: mean power ``real² + imag²`` in dB, and standard deviation in dB of the power
     of the rows (SRS occasions, receive antennas, ports). Rows of zero power, such as an RB without SRS, are left out.
+    With ``window`` (start, end epoch), only the SRS occasions dated inside it (see ``csi_occasions``).
     Returns (RBs, mean dB, standard deviation dB, rows used).
     """
     want = None if rnti is None else int(rnti, 16)
     stats: dict[int, list[float]] = {}  # rb: [sum of powers, count, mean of dB, M2 of dB]
     rows = 0
-    columns = None
-    opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(path, "rt") as fp:
-        for line in fp:
-            if line.startswith("#"):
-                continue
-            fields = line.rstrip("\n").split(",")
-            if columns is None:  # column header
-                names = [c.strip() for c in fields]
-                columns = (names.index("rnti"), names.index("rb"), names.index("real"), names.index("imag"))
-                continue
-            try:
-                if want is not None and int(fields[columns[0]], 16) != want:
-                    continue
-                index = int(fields[columns[1]])
-                power = float(fields[columns[2]]) ** 2 + float(fields[columns[3]]) ** 2
-            except (ValueError, IndexError):
-                continue
-            if power <= 0:
-                continue
+    for when, _, estimates in csi_occasions(path, want):
+        if window is not None and when is not None and not window[0] <= when <= window[1]:
+            continue
+        for index, value in estimates.items():
+            power = abs(value) ** 2
             stat = stats.setdefault(index, [0.0, 0, 0.0, 0.0])
             db = 10 * math.log10(power)
             stat[0] += power
@@ -861,12 +850,99 @@ def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], 
     return rbs, mean_db, std_db, rows
 
 
+# A CSI file is written in batches (about 5 s), each preceded by "# TIMESTAMP: <UTC>", the time of its flush, that
+# is of its end. The cuts per section are whole batches: a cut overlaps the neighbour sections by up to a batch.
+CSI_FRAME_S = 0.01  # NR radio frame
+CSI_FRAMES = 1024  # SFN range
+
+
+def csi_occasions(path: str | Path, want: int | None = None) -> Iterable[tuple[float | None, tuple, dict[int, complex]]]:
+    """
+    SRS occasions of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), of the UE ``want`` (RNTI as an int) or
+    of all UEs: (time, (frame, slot, rnti, antenna, port), {rb: estimate}), RBs of zero estimate left out. The time
+    (epoch) of an occasion is the end of its batch (its TIMESTAMP, to the second: + 0.5 s) minus the frames that follow
+    it in the batch, so within about 0.5 s; None in a file without TIMESTAMP.
+    """
+    columns = None
+    batch: list[tuple[tuple, dict[int, complex]]] = []
+    batch_end = None
+
+    def dated(batch, batch_end):
+        if batch_end is None:
+            for key, estimates in batch:
+                yield None, key, estimates
+            return
+        frames, offset, previous = [], 0, None
+        for key, _ in batch:  # frames wrap every CSI_FRAMES within a batch of a few seconds
+            frame = int(key[0])
+            if previous is not None and frame < previous - CSI_FRAMES // 2:
+                offset += CSI_FRAMES
+            previous = frame
+            frames.append(frame + offset)
+        for (key, estimates), frame in zip(batch, frames):
+            yield batch_end + 0.5 - (frames[-1] - frame) * CSI_FRAME_S, key, estimates
+
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as fp:
+        for line in fp:
+            if line.startswith("# TIMESTAMP:"):
+                yield from dated(batch, batch_end)
+                batch = []
+                try:
+                    batch_end = calendar.timegm(time.strptime(line.split(":", 1)[1].strip(), "%Y-%m-%d %H:%M:%S"))
+                except ValueError:
+                    batch_end = None
+                continue
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split(",")
+            if columns is None:  # column header
+                names = [c.strip() for c in fields]
+                columns = [names.index(n) for n in ("frame", "slot", "rnti", "ant_rx", "port_tx", "rb", "real", "imag")]
+                continue
+            try:
+                frame, slot, ue, antenna, port, rb, real, imag = (fields[i] for i in columns)
+                if want is not None and int(ue, 16) != want:
+                    continue
+                value = complex(float(real), float(imag))
+                key = (int(frame), int(slot), ue, int(antenna), int(port))
+                index = int(rb)
+            except (ValueError, IndexError):
+                continue
+            if not batch or batch[-1][0] != key:  # the rows of an occasion are contiguous in the file
+                batch.append((key, {}))
+            if value:
+                batch[-1][1][index] = value
+    yield from dated(batch, batch_end)
+
+
+def csi_section_windows(csi_directory: str | Path, *, margin_s: float = 1.0) -> dict[str, tuple[float, float]]:
+    """
+    Start and end (epoch) of each section of the CSI of a component (``csi_windows.json`` of its directory), narrowed
+    by margin_s at both ends for the uncertainty of the time of the occasions. Empty without the file.
+    """
+    path = Path(csi_directory) / "csi_windows.json"
+    if not path.exists():
+        return {}
+    windows = json.loads(path.read_text()).get("windows", [])
+    return {
+        w["name"]: (float(w["start_epoch"]) + margin_s, float(w["end_epoch"]) - margin_s)
+        for w in windows
+        if w.get("level") == "section" and w.get("start_epoch") and w.get("end_epoch")
+    }
+
+
 # Largest magnitude of the real and imaginary parts of an int16 channel estimate (OAI saturates them there)
 CSI_INT16_LIMIT = 32767
 
 
 def csi_rb_signal_noise(
-    path: str | Path, rnti: str, *, stats: dict[str, int] | None = None
+    path: str | Path,
+    rnti: str,
+    *,
+    stats: dict[str, int] | None = None,
+    window: tuple[float, float] | None = None,
+    burst_db: float | None = None,
 ) -> tuple[list[int], list[float], list[float], int]:
     """
     Signal and noise power per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz``
@@ -881,77 +957,78 @@ def csi_rb_signal_noise(
     follows what the receiver gets besides the UE (thermal noise, interference). RBs without estimate, the edges, and
     the RBs where the noise exceeds the estimate are left out. Returns (RBs, signal dB, noise dB, estimates used).
 
-    With ``stats`` (a dict), also counts the values of the UE (``values``), those within 3 dB of the int16 limit of
-    the estimates (``near_limit``: magnitude |Ĥ| at least 32767 / √2), those at the limit (``at_limit``: one part
-    at ±32767 or -32768) and the largest part (``largest``), and keeps the mean signal and noise power of each
-    occasion with its receive antenna (``occasions``: (antenna, power, noise)), for ``noise_signal_slope``.
+    With ``window`` (start, end epoch), only the occasions dated inside it (``csi_occasions``): a cut per section
+    holds whole batches, which overlap the neighbour sections. With ``burst_db``, the occasions whose power exceeds
+    the median of their receive antenna by more than burst_db are left out: rare bursts of UE power, near the int16
+    limit, whose noise term would weigh on the mean of a whole section.
+
+    With ``stats`` (a dict), also counts the values of the occasions used (``values``), those within 3 dB of the
+    int16 limit of the estimates (``near_limit``: magnitude |Ĥ| at least 32767 / √2), those at the limit
+    (``at_limit``: one part at ±32767 or -32768) and the largest part (``largest``), keeps the mean signal and noise
+    power of each occasion used with its receive antenna (``occasions``: (antenna, power, noise)), for
+    ``noise_signal_slope``, and counts the occasions left out (``outside_window``, ``bursts``) and those without
+    time (``undated``).
     """
     want = int(rnti, 16)
-    power: dict[int, float] = {}
-    noise: dict[int, float] = {}
-    count: dict[int, int] = {}
-    used = 0
-    values = near_limit = at_limit = largest = 0
     near = CSI_INT16_LIMIT**2 / 2  # |Ĥ|² of a magnitude 3 dB below the int16 limit
-    occasions: list[tuple[int, float, float]] = []
-
-    def flush(h: dict[int, complex], antenna: int) -> None:
-        nonlocal used
-        occasion_power = occasion_noise = 0.0
-        occasion_rbs = 0
+    kept = []  # per occasion: antenna, mean power, mean noise, {rb: (power, noise)}, limit counts
+    outside_window = undated = 0
+    for when, key, h in csi_occasions(path, want):
+        if when is None:
+            undated += 1
+        elif window is not None and not window[0] <= when <= window[1]:
+            outside_window += 1
+            continue
+        parts = [max(abs(value.real), abs(value.imag)) for value in h.values()]
+        counts = (
+            len(h),
+            sum(abs(value) ** 2 >= near for value in h.values()),
+            sum(part >= CSI_INT16_LIMIT for part in parts),
+            max(parts, default=0),
+        )
         turn = sum((h[rb + 1] * h[rb].conjugate() for rb in h if rb + 1 in h), 0j)
         if turn:  # linear phase across the RBs (timing offset): removed
             step = turn / abs(turn)
             h = {rb: value * step ** (-rb) for rb, value in h.items()}
-        for rb, value in h.items():
-            if rb - 1 in h and rb + 1 in h:
-                error = value - (h[rb - 1] + h[rb + 1]) / 2
-                power[rb] = power.get(rb, 0.0) + abs(value) ** 2
-                noise[rb] = noise.get(rb, 0.0) + abs(error) ** 2 / 1.5
-                count[rb] = count.get(rb, 0) + 1
-                used += 1
-                occasion_power += abs(value) ** 2
-                occasion_noise += abs(error) ** 2 / 1.5
-                occasion_rbs += 1
-        if stats is not None and occasion_rbs and occasion_noise:
-            occasions.append((antenna, occasion_power / occasion_rbs, occasion_noise / occasion_rbs))
-
-    columns = None
-    occasion, estimates = None, {}
-    opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(path, "rt") as fp:
-        for line in fp:
-            if line.startswith("#"):
-                continue
-            fields = line.rstrip("\n").split(",")
-            if columns is None:  # column header
-                names = [c.strip() for c in fields]
-                columns = [names.index(n) for n in ("frame", "slot", "rnti", "ant_rx", "port_tx", "rb", "real", "imag")]
-                continue
-            try:
-                frame, slot, ue, antenna, port, rb, real, imag = (fields[i] for i in columns)
-                if int(ue, 16) != want:
-                    continue
-                value = complex(float(real), float(imag))
-                key = (frame, slot, ue, antenna, port)
-                index = int(rb)
-            except (ValueError, IndexError):
-                continue
-            if key != occasion:  # the rows of an occasion are contiguous in the file
-                if occasion is not None:
-                    flush(estimates, int(occasion[3]))
-                occasion, estimates = key, {}
-            if value:
-                estimates[index] = value
-                values += 1
-                part = max(abs(value.real), abs(value.imag))
-                largest = max(largest, part)
-                near_limit += abs(value) ** 2 >= near
-                at_limit += part >= CSI_INT16_LIMIT
-    if occasion is not None:
-        flush(estimates, int(occasion[3]))
+        terms = {
+            rb: (abs(value) ** 2, abs(value - (h[rb - 1] + h[rb + 1]) / 2) ** 2 / 1.5)
+            for rb, value in h.items()
+            if rb - 1 in h and rb + 1 in h
+        }
+        power = sum(p for p, _ in terms.values()) / len(terms) if terms else 0.0
+        noise = sum(n for _, n in terms.values()) / len(terms) if terms else 0.0
+        kept.append((key[3], power, noise, terms, counts))
+    bursts = 0
+    if burst_db is not None:
+        limit = {}
+        for antenna in {k[0] for k in kept}:
+            powers = sorted(k[1] for k in kept if k[0] == antenna and k[1] > 0)
+            if powers:
+                limit[antenna] = powers[len(powers) // 2] * 10 ** (burst_db / 10)
+        before = len(kept)
+        kept = [k for k in kept if k[1] <= limit.get(k[0], math.inf)]
+        bursts = before - len(kept)
+    power: dict[int, float] = {}
+    noise: dict[int, float] = {}
+    count: dict[int, int] = {}
+    used = 0
+    for _, _, _, terms, _ in kept:
+        for rb, (p, n) in terms.items():
+            power[rb] = power.get(rb, 0.0) + p
+            noise[rb] = noise.get(rb, 0.0) + n
+            count[rb] = count.get(rb, 0) + 1
+            used += 1
     if stats is not None:
-        stats.update(values=values, near_limit=near_limit, at_limit=at_limit, largest=int(largest), occasions=occasions)
+        stats.update(
+            values=sum(k[4][0] for k in kept),
+            near_limit=sum(k[4][1] for k in kept),
+            at_limit=sum(k[4][2] for k in kept),
+            largest=int(max((k[4][3] for k in kept), default=0)),
+            occasions=[(antenna, p, n) for antenna, p, n, terms, _ in kept if terms and n],
+            outside_window=outside_window,
+            bursts=bursts,
+            undated=undated,
+        )
     rbs = sorted(rb for rb in power if 0 < noise[rb] < power[rb])
     signal_db = [10 * math.log10((power[rb] - noise[rb]) / count[rb]) for rb in rbs]
     noise_db = [10 * math.log10(noise[rb] / count[rb]) for rb in rbs]

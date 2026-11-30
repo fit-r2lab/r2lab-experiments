@@ -1,12 +1,14 @@
 """Offline tests of r2lab_experiments.interference: no fit node, a local script stands in for uhd_siggen."""
 
 import asyncio
+import calendar
 import gzip
 import json
 import math
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -708,3 +710,40 @@ def test_restart_n3xx(monkeypatch):
         20,
         ["pdu", "on", "n320"],
     ]
+
+
+def test_csi_occasions_dated_from_the_batch_timestamp(tmp_path):
+    """Each batch ends at its TIMESTAMP: an occasion is dated by the frames that follow it, across the SFN wrap."""
+    lines = [CSI_HEADER.rstrip("\n"), "# TIMESTAMP: 2026-11-30 11:51:26"]
+    for frame in (1020, 1022, 2, 4):
+        lines.append(f"{frame},14,0xc6f9,0,0,0,10,10")
+    path = tmp_path / "csi.csv"
+    path.write_text("\n".join(lines) + "\n")
+    end = calendar.timegm((2026, 11, 30, 11, 51, 26, 0, 0, 0)) + 0.5
+    times = [when for when, _, _ in interference.csi_occasions(path)]
+    assert times == pytest.approx([end - 0.08, end - 0.06, end - 0.02, end])
+
+
+def test_csi_window_and_bursts_left_out(tmp_path):
+    """Occasions of a neighbour section (dated outside the window) and UE power bursts do not count."""
+    lines = [CSI_HEADER.rstrip("\n")]
+    start = calendar.timegm((2026, 11, 30, 12, 0, 0, 0, 0, 0))
+    for batch in range(4):  # 4 batches of 1 s (100 frames), ending at start + batch; the last one belongs to the next section
+        lines.append("# TIMESTAMP: " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start + batch)))
+        for frame in range(100):
+            noisy = batch == 3
+            burst = batch == 1 and frame == 50
+            for rb in range(20):
+                amplitude = 10000 if burst else 100
+                noise = (50 if noisy else 1000 if burst else 1) * (1 if rb % 2 else -1)
+                lines.append(f"{batch * 100 + frame},14,0xc6f9,0,0,{rb},{amplitude + noise},0")
+    path = tmp_path / "csi.csv.gz"
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+    window = (start - 1, start + 2.5)
+    stats = {}
+    _, _, noise_db, _ = interference.csi_rb_signal_noise(path, "c6f9", stats=stats, window=window, burst_db=10)
+    assert (stats["outside_window"], stats["bursts"], len(stats["occasions"])) == (100, 1, 299)
+    assert max(noise_db) == pytest.approx(10 * math.log10(4 / 1.5 * 1), abs=0.1)  # second difference of ±1: 4
+    _, _, all_db, _ = interference.csi_rb_signal_noise(path, "c6f9")
+    assert max(all_db) > max(noise_db) + 20  # without them, the noisy batch and the burst dominate
