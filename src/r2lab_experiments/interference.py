@@ -20,6 +20,7 @@ section) and post the interference windows as Grafana annotations.
 
 import asyncio
 import base64
+import calendar
 import csv
 import gzip
 import json
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "CSI_INT16_LIMIT",
     "FIT_USRPS",
     "N3XX_ADDRESSES",
     "N3XX_USRPS",
@@ -673,6 +675,36 @@ def prometheus_section_means(
     return {s: {sec: sum(v) / len(v) for sec, v in per.items() if v} for s, per in sorted(sums.items())}
 
 
+def i0_contrast(
+    run_directory: str | Path, emission_rbs: Iterable[int], *, edge_rbs: int = 0, query: str = "ran_i0_noise_offset_db"
+) -> dict[str, float]:
+    """
+    Per section, mean I0 of the emitted RBs minus that of the RBs away from them (dB), from the I0 of each PRB that
+    the gNB exports (``prb_index`` label). OAI exports the I0 of each PRB minus its mean over the carrier, not its
+    level: the mean of these offsets changes with the share of the carrier the emission covers, and can fall while the
+    noise rises. Their contrast between the emitted RBs and the others shows the emission. RBs within edge_rbs of the
+    emission are left out; empty without such series, or when the emission covers the whole carrier.
+    """
+    emitted = set(emission_rbs)
+    windows = section_windows(run_directory)
+    sums: dict[str, dict[bool, list[float]]] = {}
+    for name, metric, t, value in _prometheus_points(run_directory):
+        if name != query or "prb_index" not in metric:
+            continue
+        prb = int(metric["prb_index"])
+        inside = prb in emitted
+        if not inside and any(abs(prb - rb) <= edge_rbs for rb in emitted):
+            continue
+        for section, (start, end) in windows.items():
+            if start <= t <= end:
+                sums.setdefault(section, {True: [], False: []})[inside].append(value)
+    return {
+        section: sum(v[True]) / len(v[True]) - sum(v[False]) / len(v[False])
+        for section, v in sums.items()
+        if v[True] and v[False]
+    }
+
+
 def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
     """
     Series whose name contains pattern (case ignored), for one UE: the series of that RNTI, and the series without
@@ -816,36 +848,35 @@ def traffic_rnti(means: dict[str, dict[str, float]], direction: str) -> str | No
     return best[1] if best else None
 
 
-def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], list[float], list[float], int]:
+def csi_rb_stats(
+    path: str | Path,
+    rnti: str | None = None,
+    *,
+    window: tuple[float, float] | None = None,
+    burst_db: float | None = None,
+) -> tuple[list[int], list[float], list[float], int]:
     """
     Per RB of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), over the rows of one UE (``rnti``, hexadecimal
     with or without 0x) or of all UEs: mean power ``real² + imag²`` in dB, and standard deviation in dB of the power
     of the rows (SRS occasions, receive antennas, ports). Rows of zero power, such as an RB without SRS, are left out.
-    Returns (RBs, mean dB, standard deviation dB, rows used).
+    With ``window`` (start, end epoch), only the SRS occasions dated inside it (see ``csi_occasions``). With
+    ``burst_db``, the occasions whose mean power exceeds the median of their receive antenna by more than burst_db
+    are left out, as in ``csi_rb_signal_noise``. Returns (RBs, mean dB, standard deviation dB, rows used).
     """
     want = None if rnti is None else int(rnti, 16)
+    occasions = []  # (antenna, mean power, estimates)
+    for when, key, estimates in csi_occasions(path, want):
+        if window is not None and when is not None and not window[0] <= when <= window[1]:
+            continue
+        if estimates:
+            occasions.append((key[3], sum(abs(v) ** 2 for v in estimates.values()) / len(estimates), estimates))
+    if burst_db is not None:
+        occasions = _without_bursts(occasions, burst_db)
     stats: dict[int, list[float]] = {}  # rb: [sum of powers, count, mean of dB, M2 of dB]
     rows = 0
-    columns = None
-    opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(path, "rt") as fp:
-        for line in fp:
-            if line.startswith("#"):
-                continue
-            fields = line.rstrip("\n").split(",")
-            if columns is None:  # column header
-                names = [c.strip() for c in fields]
-                columns = (names.index("rnti"), names.index("rb"), names.index("real"), names.index("imag"))
-                continue
-            try:
-                if want is not None and int(fields[columns[0]], 16) != want:
-                    continue
-                index = int(fields[columns[1]])
-                power = float(fields[columns[2]]) ** 2 + float(fields[columns[3]]) ** 2
-            except (ValueError, IndexError):
-                continue
-            if power <= 0:
-                continue
+    for _, _, estimates in occasions:
+        for index, value in estimates.items():
+            power = abs(value) ** 2
             stat = stats.setdefault(index, [0.0, 0, 0.0, 0.0])
             db = 10 * math.log10(power)
             stat[0] += power
@@ -860,37 +891,50 @@ def csi_rb_stats(path: str | Path, rnti: str | None = None) -> tuple[list[int], 
     return rbs, mean_db, std_db, rows
 
 
-def csi_rb_snr(path: str | Path, rnti: str | None = None) -> tuple[list[int], list[float], int]:
+# A CSI file is written in batches (flush_period_s of its header), each preceded by "# TIMESTAMP: <UTC>", the time of
+# its flush, that is of its end. The cuts per section are whole batches: a cut overlaps its neighbours by up to a batch.
+CSI_FRAME_S = 0.01  # NR radio frame
+CSI_FRAMES = 1024  # SFN range
+
+
+def csi_occasions(path: str | Path, want: int | None = None) -> Iterable[tuple[float | None, tuple, dict[int, complex]]]:
     """
-    SNR per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), for one UE
-    (``rnti``, hexadecimal with or without 0x) or all UEs.
-
-    For each SRS occasion, receive antenna and port, the estimate of an RB is H + N. The channel H changes little from
-    one RB to the next (static UE), the noise N is independent: the second difference
-    ``e = Ĥ[rb] - (Ĥ[rb-1] + Ĥ[rb+1]) / 2`` is mostly noise, of power 1.5 x the noise power. The SNR of an RB is
-    ``(E|Ĥ|² - N) / N`` with ``N = E|e|² / 1.5``. A power change of an occasion (UE power control, gain) scales both terms: unlike the
-    mean |H|², the SNR shows the noise. RBs without estimate, and the edges, are left out.
-    Returns (RBs, SNR dB, estimates used).
+    SRS occasions of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), of the UE ``want`` (RNTI as an int) or
+    of all UEs: (time, (frame, slot, rnti, antenna, port), {rb: estimate}), RBs of zero estimate left out. The time
+    (epoch) of an occasion is the end of its batch (its TIMESTAMP, to the second: + 0.5 s) minus the frames that follow
+    it in the batch, so within about 0.5 s, whatever the length of the batch as long as two successive occasions are
+    less than half the SFN range (5.12 s) apart; None in a file without TIMESTAMP.
     """
-    want = None if rnti is None else int(rnti, 16)
-    signal: dict[int, float] = {}
-    noise: dict[int, float] = {}
-    used = 0
-
-    def flush(h: dict[int, complex]) -> None:
-        nonlocal used
-        for rb, value in h.items():
-            if rb - 1 in h and rb + 1 in h:
-                error = value - (h[rb - 1] + h[rb + 1]) / 2
-                signal[rb] = signal.get(rb, 0.0) + abs(value) ** 2
-                noise[rb] = noise.get(rb, 0.0) + abs(error) ** 2 / 1.5
-                used += 1
-
     columns = None
-    occasion, estimates = None, {}
+    batch: list[tuple[tuple, dict[int, complex]]] = []
+    batch_end = None
+
+    def dated(batch, batch_end):
+        if batch_end is None:
+            for key, estimates in batch:
+                yield None, key, estimates
+            return
+        frames, offset, previous = [], 0, None
+        for key, _ in batch:  # frames wrap every CSI_FRAMES within a batch of a few seconds
+            frame = int(key[0])
+            if previous is not None and frame < previous - CSI_FRAMES // 2:
+                offset += CSI_FRAMES
+            previous = frame
+            frames.append(frame + offset)
+        for (key, estimates), frame in zip(batch, frames):
+            yield batch_end + 0.5 - (frames[-1] - frame) * CSI_FRAME_S, key, estimates
+
     opener = gzip.open if str(path).endswith(".gz") else open
     with opener(path, "rt") as fp:
         for line in fp:
+            if line.startswith("# TIMESTAMP:"):
+                yield from dated(batch, batch_end)
+                batch = []
+                try:
+                    batch_end = calendar.timegm(time.strptime(line.split(":", 1)[1].strip(), "%Y-%m-%d %H:%M:%S"))
+                except ValueError:
+                    batch_end = None
+                continue
             if line.startswith("#"):
                 continue
             fields = line.rstrip("\n").split(",")
@@ -903,19 +947,174 @@ def csi_rb_snr(path: str | Path, rnti: str | None = None) -> tuple[list[int], li
                 if want is not None and int(ue, 16) != want:
                     continue
                 value = complex(float(real), float(imag))
-                key = (frame, slot, ue, antenna, port)
+                key = (int(frame), int(slot), ue, int(antenna), int(port))
                 index = int(rb)
             except (ValueError, IndexError):
                 continue
-            if key != occasion:  # the rows of an occasion are contiguous in the file
-                flush(estimates)
-                occasion, estimates = key, {}
+            if not batch or batch[-1][0] != key:  # the rows of an occasion are contiguous in the file
+                batch.append((key, {}))
             if value:
-                estimates[index] = value
-    flush(estimates)
-    # E|Ĥ|² is |H|² + the noise power: the noise is removed from it (RBs where the noise dominates are left out)
-    rbs = sorted(rb for rb in signal if 0 < noise[rb] < signal[rb])
-    return rbs, [10 * math.log10((signal[rb] - noise[rb]) / noise[rb]) for rb in rbs], used
+                batch[-1][1][index] = value
+    yield from dated(batch, batch_end)
+
+
+# SRS occasions this far above the median power of their receive antenna: bursts of UE power, left out
+CSI_BURST_DB = 10.0
+
+
+def _without_bursts(occasions: list[tuple], burst_db: float) -> list[tuple]:
+    """Occasions (antenna, mean power, ...) whose power does not exceed the median of their antenna by burst_db."""
+    limit = {}
+    for antenna in {o[0] for o in occasions}:
+        powers = sorted(o[1] for o in occasions if o[0] == antenna and o[1] > 0)
+        if powers:
+            limit[antenna] = powers[len(powers) // 2] * 10 ** (burst_db / 10)
+    return [o for o in occasions if o[1] <= limit.get(o[0], math.inf)]
+
+
+def csi_section_windows(csi_directory: str | Path, *, margin_s: float = 1.0) -> dict[str, tuple[float, float]]:
+    """
+    Start and end (epoch) of each section of the CSI of a component (``csi_windows.json`` of its directory), narrowed
+    at both ends by margin_s, for the uncertainty of the time of the occasions, but by a quarter of the section at most
+    (short sections). Empty without the file.
+    """
+    path = Path(csi_directory) / "csi_windows.json"
+    if not path.exists():
+        return {}
+    windows = json.loads(path.read_text()).get("windows", [])
+    result = {}
+    for w in windows:
+        if w.get("level") == "section" and w.get("start_epoch") and w.get("end_epoch"):
+            start, end = float(w["start_epoch"]), float(w["end_epoch"])
+            margin = min(margin_s, (end - start) / 4)
+            result[w["name"]] = (start + margin, end - margin)
+    return result
+
+
+# Largest magnitude of the real and imaginary parts of an int16 channel estimate (OAI saturates them there)
+CSI_INT16_LIMIT = 32767
+
+
+def csi_rb_signal_noise(
+    path: str | Path,
+    rnti: str,
+    *,
+    stats: dict[str, int] | None = None,
+    window: tuple[float, float] | None = None,
+    burst_db: float | None = None,
+) -> tuple[list[int], list[float], list[float], int]:
+    """
+    Signal and noise power per RB of the SRS channel estimates of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz``
+    cut), for one UE (``rnti``, hexadecimal with or without 0x), in dB of the units of the estimates.
+
+    For each SRS occasion, receive antenna and port, the estimate of an RB is ``Ĥ = H + W``: the channel, scaled by
+    the power of the UE, plus the noise of the receiver. The channel changes little from one RB to the next, the noise
+    is independent: the second difference ``e = Ĥ[rb] - (Ĥ[rb-1] + Ĥ[rb+1]) / 2`` is mostly noise, of power 1.5 times
+    the noise power N. A timing offset of the UE turns the phase of the estimate linearly across the RBs: this phase
+    is removed from each occasion first, so that the second difference does not count it as noise. Per RB: noise
+    ``N = E|e|² / 1.5`` and signal ``E|Ĥ|² - N``. The signal follows the power of the UE (power control), the noise
+    follows what the receiver gets besides the UE (thermal noise, interference). RBs without estimate, the edges, and
+    the RBs where the noise exceeds the estimate are left out. Returns (RBs, signal dB, noise dB, estimates used).
+
+    With ``window`` (start, end epoch), only the occasions dated inside it (``csi_occasions``): a cut per section
+    holds whole batches, which overlap the neighbour sections. With ``burst_db``, the occasions whose power exceeds
+    the median of their receive antenna by more than burst_db are left out: rare bursts of UE power, near the int16
+    limit, whose noise term would weigh on the mean of a whole section.
+
+    With ``stats`` (a dict), also counts the values of the occasions used (``values``), those within 3 dB of the
+    int16 limit of the estimates (``near_limit``: magnitude |Ĥ| at least 32767 / √2), those at the limit
+    (``at_limit``: one part at ±32767 or -32768) and the largest part (``largest``), keeps the mean signal and noise
+    power of each occasion used with its receive antenna (``occasions``: (antenna, power, noise)), for
+    ``noise_signal_slope``, and counts the occasions left out (``outside_window``, ``bursts``) and those without
+    time (``undated``).
+    """
+    want = int(rnti, 16)
+    near = CSI_INT16_LIMIT**2 / 2  # |Ĥ|² of a magnitude 3 dB below the int16 limit
+    kept = []  # per occasion: antenna, mean power, mean noise, {rb: (power, noise)}, limit counts
+    outside_window = undated = 0
+    for when, key, h in csi_occasions(path, want):
+        if when is None:
+            undated += 1
+        elif window is not None and not window[0] <= when <= window[1]:
+            outside_window += 1
+            continue
+        parts = [max(abs(value.real), abs(value.imag)) for value in h.values()]
+        counts = (
+            len(h),
+            sum(abs(value) ** 2 >= near for value in h.values()),
+            sum(part >= CSI_INT16_LIMIT for part in parts),
+            max(parts, default=0),
+        )
+        turn = sum((h[rb + 1] * h[rb].conjugate() for rb in h if rb + 1 in h), 0j)
+        if turn:  # linear phase across the RBs (timing offset): removed
+            step = turn / abs(turn)
+            h = {rb: value * step ** (-rb) for rb, value in h.items()}
+        terms = {
+            rb: (abs(value) ** 2, abs(value - (h[rb - 1] + h[rb + 1]) / 2) ** 2 / 1.5)
+            for rb, value in h.items()
+            if rb - 1 in h and rb + 1 in h
+        }
+        power = sum(p for p, _ in terms.values()) / len(terms) if terms else 0.0
+        noise = sum(n for _, n in terms.values()) / len(terms) if terms else 0.0
+        kept.append((key[3], power, noise, terms, counts))
+    bursts = 0
+    if burst_db is not None:
+        before = len(kept)
+        kept = _without_bursts(kept, burst_db)
+        bursts = before - len(kept)
+    power: dict[int, float] = {}
+    noise: dict[int, float] = {}
+    count: dict[int, int] = {}
+    used = 0
+    for _, _, _, terms, _ in kept:
+        for rb, (p, n) in terms.items():
+            power[rb] = power.get(rb, 0.0) + p
+            noise[rb] = noise.get(rb, 0.0) + n
+            count[rb] = count.get(rb, 0) + 1
+            used += 1
+    if stats is not None:
+        stats.update(
+            values=sum(k[4][0] for k in kept),
+            near_limit=sum(k[4][1] for k in kept),
+            at_limit=sum(k[4][2] for k in kept),
+            largest=int(max((k[4][3] for k in kept), default=0)),
+            occasions=[(antenna, p, n) for antenna, p, n, terms, _ in kept if terms and n],
+            outside_window=outside_window,
+            bursts=bursts,
+            undated=undated,
+        )
+    rbs = sorted(rb for rb in power if 0 < noise[rb] < power[rb])
+    signal_db = [10 * math.log10((power[rb] - noise[rb]) / count[rb]) for rb in rbs]
+    noise_db = [10 * math.log10(noise[rb] / count[rb]) for rb in rbs]
+    return rbs, signal_db, noise_db, used
+
+
+def noise_signal_slope(occasions: list[tuple[int, float, float]], *, min_spread_db: float = 1.0) -> float | None:
+    """
+    How the noise term of the estimates follows their power from one SRS occasion to the next (``occasions`` of the
+    ``stats`` of ``csi_rb_signal_noise``): slope of the noise (dB) against the power (dB), per receive antenna,
+    median over the antennas. Near 0, the noise does not depend on the signal: the noise of the receiver. Near 1, it
+    is proportional to the signal (precision of the estimate). Above 1, it grows faster than the signal: the
+    estimates are clipped. None when the power of the occasions varies by less than min_spread_db.
+    """
+    slopes = []
+    for antenna in sorted({a for a, _, _ in occasions}):
+        points = [(10 * math.log10(p), 10 * math.log10(n)) for a, p, n in occasions if a == antenna and p > 0 and n > 0]
+        if len(points) < 20:
+            continue
+        mean_x = sum(x for x, _ in points) / len(points)
+        mean_y = sum(y for _, y in points) / len(points)
+        var_x = sum((x - mean_x) ** 2 for x, _ in points) / len(points)
+        if math.sqrt(var_x) < min_spread_db:
+            continue
+        slopes.append(sum((x - mean_x) * (y - mean_y) for x, y in points) / len(points) / var_x)
+    return sorted(slopes)[len(slopes) // 2] if slopes else None
+
+
+def csi_rb_snr(path: str | Path, rnti: str) -> tuple[list[int], list[float], int]:
+    """SNR per RB (dB) of the SRS channel estimates of one UE: signal minus noise of ``csi_rb_signal_noise``."""
+    rbs, signal_db, noise_db, used = csi_rb_signal_noise(path, rnti)
+    return rbs, [s - n for s, n in zip(signal_db, noise_db)], used
 
 
 def snr_change(
@@ -940,11 +1139,98 @@ def _smooth(values: dict[int, float], smooth_rbs: int) -> dict[int, float]:
     return smoothed
 
 
+def noise_rise(
+    baseline: dict[int, float], interference: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5
+) -> dict[int, float]:
+    """
+    Noise rise (dB) of each RB in the interference section, compared with the highest of the baseline and the
+    recovery (noise per RB of ``csi_rb_signal_noise``), averaged over smooth_rbs neighbour RBs: compared with both, a
+    drift between the sections is not taken for the emission.
+    """
+    rbs = sorted(set(baseline) & set(interference) & set(recovery))
+    return _smooth({rb: interference[rb] - max(baseline[rb], recovery[rb]) for rb in rbs}, smooth_rbs)
+
+
+def signal_following_noise(
+    signal: dict[int, float],
+    noise: dict[int, float],
+    reference_signal: dict[int, float],
+    reference_noise: dict[int, float],
+    rbs: Iterable[int],
+    *,
+    min_signal_change_db: float = 1.0,
+) -> float | None:
+    """
+    Share k of the noise term that follows the signal (per RB, dB, of ``csi_rb_signal_noise``): besides the noise of
+    the receiver, the noise term holds a part proportional to the signal (EVM of the UE transmitter, curvature of the
+    channel across the RBs). Between a reference section and another, on RBs free of emission (``rbs``), the noise of
+    the receiver cancels: N - N_ref = k (S - S_ref) in linear power, fitted by least squares. None when the median
+    signal change is below min_signal_change_db (the UE power did not move: nothing to fit) or when k is not positive.
+    The fit assumes that the rise of the noise on these RBs comes from the UE: an extra noise that does not depend on
+    the signal (leakage of the emission) can fit as well when the signal changes by about as much on every RB, so the
+    result tells how much of the rise the UE power can explain, not that it does.
+    """
+    linear = lambda db: 10 ** (db / 10)
+    pairs = [
+        (linear(signal[rb]) - linear(reference_signal[rb]), linear(noise[rb]) - linear(reference_noise[rb]))
+        for rb in rbs
+        if rb in signal and rb in noise and rb in reference_signal and rb in reference_noise
+    ]
+    changes = sorted(signal[rb] - reference_signal[rb] for rb in rbs if rb in signal and rb in reference_signal)
+    if not pairs or abs(changes[len(changes) // 2]) < min_signal_change_db:
+        return None
+    k = sum(ds * dn for ds, dn in pairs) / sum(ds * ds for ds, _ in pairs)
+    return k if k > 0 else None
+
+
+def remove_signal_following(
+    noise: dict[int, float], signal: dict[int, float], reference_signal: dict[int, float], k: float
+) -> dict[int, float]:
+    """
+    Noise per RB (dB) without the change of its part that follows the signal (k of ``signal_following_noise``):
+    N - k (S - S_ref) in linear power, at least a hundredth of N.
+    """
+    linear = lambda db: 10 ** (db / 10)
+    return {
+        rb: 10 * math.log10(max(linear(n) - k * (linear(signal[rb]) - linear(reference_signal[rb])), linear(n) / 100))
+        for rb, n in noise.items()
+        if rb in signal and rb in reference_signal
+    }
+
+
+def band_means(values: dict[int, float], emission_rbs: Iterable[int], *, edge_rbs: int = 0) -> dict[str, float | None]:
+    """
+    Mean of a quantity per RB in the RBs of the emission (``in``) and out of it (``out``), the edge_rbs RBs on each
+    side of each limit of the emission left out of both. None when there is no such RB.
+    """
+    emitted = set(emission_rbs)
+    near = {rb + d for rb in emitted for d in range(-edge_rbs, edge_rbs + 1)}
+    edges = near - emitted | {
+        rb for rb in emitted if any(rb + d not in emitted for d in range(-edge_rbs, edge_rbs + 1))
+    }
+    groups = {"in": [], "out": []}
+    for rb, value in values.items():
+        if rb not in edges:
+            groups["in" if rb in emitted else "out"].append(value)
+    return {k: sum(v) / len(v) if v else None for k, v in groups.items()}
+
+
+def unreliable_rbs(snr: dict[str, dict[int, float]], *, min_snr_db: float = 3.0) -> set[int]:
+    """
+    RBs whose SRS estimate cannot be read: an SNR (dB, per RB) below min_snr_db in one of the sections without
+    emission (``baseline``, ``recovery``) of ``snr`` ({section kind: {RB: SNR}}). There the noise term holds more
+    than the noise (a channel that varies fast between RBs, other transmissions on these RBs), in every section:
+    its changes do not tell the emission.
+    """
+    return {rb for kind in ("baseline", "recovery") for rb, value in snr.get(kind, {}).items() if value < min_snr_db}
+
+
 def snr_fluctuation_db(baseline: dict[int, float], recovery: dict[int, float], *, smooth_rbs: int = 5) -> float:
     """
-    Fluctuation (dB) of the SNR per RB between two sections without emission, the baseline and the recovery, averaged
-    over smooth_rbs RBs as in ``snr_change``: the standard deviation of their difference, its mean (a drift of the
-    channel or of the UE power) removed. Below about three times this value, a change is not told from chance.
+    Fluctuation (dB) of a quantity per RB (SNR, noise) between two sections without emission, the baseline and the
+    recovery, averaged over smooth_rbs RBs as in ``snr_change``: the standard deviation of their difference, its mean
+    (a drift of the channel or of the UE power) removed. Below about three times this value, a change is not told
+    from chance.
     """
     rbs = sorted(set(baseline) & set(recovery))
     values = list(_smooth({rb: baseline[rb] - recovery[rb] for rb in rbs}, smooth_rbs).values())
