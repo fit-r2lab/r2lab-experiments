@@ -1,12 +1,14 @@
 """Offline tests of r2lab_experiments.interference: no fit node, a local script stands in for uhd_siggen."""
 
 import asyncio
+import calendar
 import gzip
 import json
 import math
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -393,14 +395,119 @@ def test_csi_rb_snr_recovers_the_snr_of_each_rb(tmp_path):
     assert all(abs(by_rb[rb] - 5) < 1 for rb in range(22, 38))  # E|Ĥ|² minus the noise: no bias at low SNR
 
 
-def test_csi_rb_snr_ignores_the_power_of_each_occasion(tmp_path):
+def _csi_receiver(path, *, ue_gain_db=0.0, noise_db_per_rb=None, delay_ns=0.0, occasions=200, n_rb=40, seed=5):
+    """CSI cut as the receiver sees it: the channel scaled by the UE power, a timing offset (linear phase across the
+    RBs), plus a receiver noise independent of the UE (its power per RB in dB, 0 dB by default)."""
+    import random
+
+    rng = random.Random(seed)
+    lines = [CSI_HEADER.rstrip("\n")]
+    amplitude = 10 * 10 ** (ue_gain_db / 20)  # signal 20 dB above a 0 dB noise
+    for occasion in range(occasions):
+        for rb in range(n_rb):
+            phase = 0.3 * math.sin(0.05 * rb) - 2 * math.pi * delay_ns * 1e-9 * 360e3 * rb
+            sigma = math.sqrt(10 ** ((noise_db_per_rb or {}).get(rb, 0.0) / 10) / 2)
+            value = amplitude * complex(math.cos(phase), math.sin(phase)) + complex(
+                rng.gauss(0, sigma), rng.gauss(0, sigma)
+            )
+            lines.append(f"{occasion},0,0xc6f9,0,0,{rb},{value.real:.4f},{value.imag:.4f}")
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+
+
+def _band(path, rbs):
+    got, signal_db, noise_db, _ = interference.csi_rb_signal_noise(path, "c6f9")
+    pick = [i for i, rb in enumerate(got) if rb in rbs]
+    return sum(signal_db[i] for i in pick) / len(pick), sum(noise_db[i] for i in pick) / len(pick)
+
+
+def test_signal_follows_the_ue_power_noise_follows_the_receiver(tmp_path):
+    """UE power +3 dB (power control) and noise +10 dB on RBs 20-39 (emission): each shows in its own term."""
+    base, during = tmp_path / "base.csv.gz", tmp_path / "during.csv.gz"
+    _csi_receiver(base)
+    _csi_receiver(during, ue_gain_db=3.0, noise_db_per_rb={rb: 10.0 for rb in range(20, 40)})
+    out_base, out_during = _band(base, range(2, 18)), _band(during, range(2, 18))
+    in_base, in_during = _band(base, range(23, 38)), _band(during, range(23, 38))
+    assert out_during[0] - out_base[0] == pytest.approx(3, abs=0.3)  # signal: the UE power, everywhere
+    assert in_during[0] - in_base[0] == pytest.approx(3, abs=0.6)
+    assert out_during[1] - out_base[1] == pytest.approx(0, abs=0.3)  # noise: only where emitted
+    assert in_during[1] - in_base[1] == pytest.approx(10, abs=0.5)
+    snr_out = (out_during[0] - out_during[1]) - (out_base[0] - out_base[1])
+    assert snr_out == pytest.approx(3, abs=0.4)  # the SNR out of the emission rises with the UE power
+
+
+def test_timing_offset_is_not_noise(tmp_path):
+    """A timing offset turns the phase linearly across the RBs: removed before the second difference."""
+    still, late = tmp_path / "still.csv.gz", tmp_path / "late.csv.gz"
+    _csi_receiver(still)
+    _csi_receiver(late, delay_ns=400)  # 52° per RB
+    assert _band(late, range(2, 38))[1] == pytest.approx(_band(still, range(2, 38))[1], abs=0.3)
+
+
+def test_csi_rb_snr_ignores_a_scale_of_the_estimates(tmp_path):
     flat, scaled = tmp_path / "flat.csv.gz", tmp_path / "scaled.csv.gz"
     _csi_file(flat, [10.0] * 30)
-    _csi_file(scaled, [10.0] * 30, gains=(1.0, 3.0, 0.3))  # UE power control: |H|² moves by ±10 dB
-    flat_snr, scaled_snr = interference.csi_rb_snr(flat)[1], interference.csi_rb_snr(scaled)[1]
-    assert sum(scaled_snr) / len(scaled_snr) == pytest.approx(10, abs=0.3)
+    _csi_file(scaled, [10.0] * 30, gains=(1.0, 3.0, 0.3))  # signal and noise scaled together (estimate normalization)
+    flat_snr, scaled_snr = interference.csi_rb_snr(flat, "c6f9")[1], interference.csi_rb_snr(scaled, "c6f9")[1]
     assert sum(flat_snr) / len(flat_snr) == pytest.approx(10, abs=0.3)
     assert scaled_snr == pytest.approx(flat_snr, abs=1)
+
+
+def test_unreliable_rbs():
+    """RBs of low SNR in a section without emission: left out, whatever the interference section shows."""
+    snr = {
+        "baseline": {1: 18.0, 2: -12.0, 3: 17.0},
+        "interference": {1: 8.0, 2: 9.0, 3: 2.0},
+        "recovery": {1: 17.0, 2: 15.0, 3: 1.0},
+    }
+    assert interference.unreliable_rbs(snr) == {2, 3}
+    assert interference.unreliable_rbs(snr, min_snr_db=-20) == set()
+
+
+def test_csi_values_near_the_int16_limit(tmp_path):
+    """Values within 3 dB of the int16 limit are counted: their noise term is clipping, not noise."""
+    lines = [CSI_HEADER.rstrip("\n")]
+    for occasion in range(4):
+        for rb in range(10):
+            value = (20000, 15000) if occasion == 0 and rb < 5 else (15000, 1000)  # 5 values of 40 near the limit
+            lines.append(f"{occasion},0,0xc6f9,0,0,{rb},{value[0]},{value[1]}")
+    path = tmp_path / "csi.csv.gz"
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+    stats = {}
+    interference.csi_rb_signal_noise(path, "c6f9", stats=stats)
+    assert {k: stats[k] for k in ("values", "near_limit", "at_limit", "largest")} == {
+        "values": 40,
+        "near_limit": 5,
+        "at_limit": 0,
+        "largest": 20000,
+    }
+    assert {a for a, _, _ in stats["occasions"]} == {0}  # occasions without noise term (flat estimates) left out
+
+
+def test_noise_signal_slope():
+    """Receiver noise: flat against the power of the occasions. Clipping: grows faster than the power."""
+    powers = [10 ** (db / 10) for db in range(70, 90)]  # occasions over 20 dB of UE power
+    thermal = [(antenna, p, 1e5) for antenna in range(2) for p in powers]
+    clipped = [(antenna, p, 1e5 * (p / powers[0]) ** 2) for antenna in range(2) for p in powers]
+    assert interference.noise_signal_slope(thermal) == pytest.approx(0)
+    assert interference.noise_signal_slope(clipped) == pytest.approx(2)
+    assert interference.noise_signal_slope([(0, 1e8, 1e5)] * 30) is None  # no power spread: no slope
+
+
+def test_noise_rise_and_band_means():
+    baseline = {rb: 0.0 for rb in range(20)}
+    recovery = {rb: 1.0 for rb in range(20)}
+    during = {rb: 1.0 for rb in range(20)} | {rb: 9.0 for rb in range(8, 12)}
+    rise = interference.noise_rise(baseline, during, recovery, smooth_rbs=1)
+    assert rise[0] == 0 and rise[9] == pytest.approx(8)  # against the highest reference
+    means = interference.band_means(rise, range(8, 12))
+    assert means == {"in": pytest.approx(8), "out": pytest.approx(0)}
+    edged = interference.band_means({rb: float(rb) for rb in range(20)}, range(8, 12), edge_rbs=1)
+    # RBs 7, 8 and 11, 12 are edges: in = 9, 10; out = 0-6, 13-19
+    assert edged["in"] == pytest.approx(9.5) and edged["out"] == pytest.approx(
+        (sum(range(7)) + sum(range(13, 20))) / 14
+    )
 
 
 def test_snr_change_against_both_references():
@@ -603,3 +710,102 @@ def test_restart_n3xx(monkeypatch):
         20,
         ["pdu", "on", "n320"],
     ]
+
+
+def test_csi_occasions_dated_from_the_batch_timestamp(tmp_path):
+    """Each batch ends at its TIMESTAMP: an occasion is dated by the frames that follow it, across the SFN wrap."""
+    lines = [CSI_HEADER.rstrip("\n"), "# TIMESTAMP: 2026-11-30 11:51:26"]
+    for frame in (1020, 1022, 2, 4):
+        lines.append(f"{frame},14,0xc6f9,0,0,0,10,10")
+    path = tmp_path / "csi.csv"
+    path.write_text("\n".join(lines) + "\n")
+    end = calendar.timegm((2026, 11, 30, 11, 51, 26, 0, 0, 0)) + 0.5
+    times = [when for when, _, _ in interference.csi_occasions(path)]
+    assert times == pytest.approx([end - 0.08, end - 0.06, end - 0.02, end])
+
+
+def test_csi_window_and_bursts_left_out(tmp_path):
+    """Occasions of a neighbour section (dated outside the window) and UE power bursts do not count."""
+    lines = [CSI_HEADER.rstrip("\n")]
+    start = calendar.timegm((2026, 11, 30, 12, 0, 0, 0, 0, 0))
+    for batch in range(4):  # 4 batches of 1 s (100 frames), ending at start + batch; the last one belongs to the next section
+        lines.append("# TIMESTAMP: " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start + batch)))
+        for frame in range(100):
+            noisy = batch == 3
+            burst = batch == 1 and frame == 50
+            for rb in range(20):
+                amplitude = 10000 if burst else 100
+                noise = (50 if noisy else 1000 if burst else 1) * (1 if rb % 2 else -1)
+                lines.append(f"{batch * 100 + frame},14,0xc6f9,0,0,{rb},{amplitude + noise},0")
+    path = tmp_path / "csi.csv.gz"
+    with gzip.open(path, "wt") as fp:
+        fp.write("\n".join(lines) + "\n")
+    window = (start - 1, start + 2.5)
+    stats = {}
+    _, _, noise_db, _ = interference.csi_rb_signal_noise(path, "c6f9", stats=stats, window=window, burst_db=10)
+    assert (stats["outside_window"], stats["bursts"], len(stats["occasions"])) == (100, 1, 299)
+    assert max(noise_db) == pytest.approx(10 * math.log10(4 / 1.5 * 1), abs=0.1)  # second difference of ±1: 4
+    _, _, all_db, _ = interference.csi_rb_signal_noise(path, "c6f9")
+    assert max(all_db) > max(noise_db) + 20  # without them, the noisy batch and the burst dominate
+
+
+def test_signal_following_noise():
+    """A noise term at signal - 35 dB: fitted from the UE power change, None when the UE power does not move."""
+    rbs = range(60)
+    signal = {rb: 60 + 8 * math.sin(rb / 7) for rb in rbs}  # frequency selective channel
+    thermal = {rb: 32.0 for rb in rbs}
+    k = 10 ** (-35 / 10)
+    noise_of = lambda s: {rb: 10 * math.log10(10 ** (thermal[rb] / 10) + k * 10 ** (s[rb] / 10)) for rb in rbs}
+    louder = {rb: value + 7 for rb, value in signal.items()}  # power control: UE +7 dB
+    fitted = interference.signal_following_noise(louder, noise_of(louder), signal, noise_of(signal), rbs)
+    assert 10 * math.log10(fitted) == pytest.approx(-35, abs=0.01)
+    rest = interference.remove_signal_following(noise_of(louder), louder, signal, fitted)
+    assert all(abs(rest[rb] - noise_of(signal)[rb]) < 0.01 for rb in rbs)
+    assert interference.signal_following_noise(signal, noise_of(signal), signal, noise_of(signal), rbs) is None
+
+
+def test_csi_section_windows_margin(tmp_path):
+    """Sections narrowed by the margin, by a quarter of a short section at most."""
+    windows = [
+        {"name": "uplink_baseline", "level": "section", "start_epoch": 100.0, "end_epoch": 140.0},
+        {"name": "uplink_interference", "level": "section", "start_epoch": 141.0, "end_epoch": 143.0},
+        {"name": "interference", "level": "campaign", "start_epoch": 90.0, "end_epoch": 200.0},
+    ]
+    (tmp_path / "csi_windows.json").write_text(json.dumps({"windows": windows}))
+    assert interference.csi_section_windows(tmp_path) == {
+        "uplink_baseline": (101.0, 139.0),
+        "uplink_interference": (141.5, 142.5),
+    }
+    assert interference.csi_section_windows(tmp_path / "missing") == {}
+
+
+def test_csi_rb_stats_bursts_left_out(tmp_path):
+    """A burst occasion 40 dB above the others does not raise the mean |H|²."""
+    lines = [CSI_HEADER.rstrip("\n")]
+    for frame in range(50):
+        amplitude = 10000 if frame == 7 else 100
+        lines += [f"{frame},14,0xc6f9,0,0,{rb},{amplitude},0" for rb in range(4)]
+    path = tmp_path / "csi.csv"
+    path.write_text("\n".join(lines) + "\n")
+    _, mean_db, _, rows = interference.csi_rb_stats(path, "c6f9", burst_db=10)
+    assert rows == 49 * 4 and mean_db == pytest.approx([40.0] * 4)
+    assert interference.csi_rb_stats(path, "c6f9")[1][0] > 52
+
+
+def test_i0_contrast(tmp_path):
+    """The exported I0 is an offset from its mean over the carrier: the contrast in / out of the emission shows it."""
+    windows = [
+        {"name": "uplink_baseline", "level": "section", "start_epoch": 0, "end_epoch": 10},
+        {"name": "uplink_interference", "level": "section", "start_epoch": 20, "end_epoch": 30},
+    ]
+    (tmp_path / "timeline_summary.json").write_text(json.dumps({"windows": windows}))
+    rows = ["query_name,query,timestamp,value,metric_json"]
+    for t, rise in ((5, 0.0), (25, 10.0)):
+        levels = {prb: (rise if 40 <= prb < 90 else 0.0) for prb in range(100)}
+        mean = sum(levels.values()) / len(levels)
+        for prb, level in levels.items():
+            metric = json.dumps({"__name__": "oai_gnb_l1_i0_noise_offset_db", "prb_index": str(prb)}).replace('"', '""')
+            rows.append(f'ran_i0_noise_offset_db,q,{t},{level - mean},"{metric}"')
+    (tmp_path / "prometheus_timeseries.csv").write_text("\n".join(rows) + "\n")
+    contrast = interference.i0_contrast(tmp_path, range(40, 90), edge_rbs=2)
+    assert contrast == pytest.approx({"uplink_baseline": 0.0, "uplink_interference": 10.0})
