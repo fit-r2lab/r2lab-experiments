@@ -1,18 +1,21 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "r2lab-experiments"
 version = "0.1.0"
 description = "R2Lab experiments with NADOR and IFRAN: O-RAN 7.2 charts and handover trigger, until IFRAN has them"
+readme = "README.md"
+license = "BSD-3-Clause-Clear"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = ["nador==1.1.1"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = ["pytest>=8,<10", "ruff>=0.9.4,<1"]
 # Jupyter kernel of the notebooks, in the same environment
-notebooks = ["ipykernel"]
+notebooks = ["ipykernel>=6,<8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -20,6 +23,11 @@ where = ["src"]
 [tool.setuptools.package-data]
 r2lab_experiments = ["assets/**/*"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+
 [tool.ruff]
 line-length = 120
+target-version = "py312"
 extend-exclude = ["notebooks"]
