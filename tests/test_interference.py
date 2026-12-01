@@ -728,7 +728,9 @@ def test_csi_window_and_bursts_left_out(tmp_path):
     """Occasions of a neighbour section (dated outside the window) and UE power bursts do not count."""
     lines = [CSI_HEADER.rstrip("\n")]
     start = calendar.timegm((2026, 11, 30, 12, 0, 0, 0, 0, 0))
-    for batch in range(4):  # 4 batches of 1 s (100 frames), ending at start + batch; the last one belongs to the next section
+    for batch in range(
+        4
+    ):  # 4 batches of 1 s (100 frames), ending at start + batch; the last one belongs to the next section
         lines.append("# TIMESTAMP: " + time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(start + batch)))
         for frame in range(100):
             noisy = batch == 3
