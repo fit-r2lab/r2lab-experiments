@@ -25,6 +25,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install IFRAN 0.0.7 used by the experiments
+        run: python -m pip install --upgrade --force-reinstall --no-deps "ifran==0.0.7"
+
       - name: Install package and development tools
         run: python -m pip install ".[dev]"
 
