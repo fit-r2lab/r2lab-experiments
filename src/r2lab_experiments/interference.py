@@ -897,7 +897,9 @@ CSI_FRAME_S = 0.01  # NR radio frame
 CSI_FRAMES = 1024  # SFN range
 
 
-def csi_occasions(path: str | Path, want: int | None = None) -> Iterable[tuple[float | None, tuple, dict[int, complex]]]:
+def csi_occasions(
+    path: str | Path, want: int | None = None
+) -> Iterable[tuple[float | None, tuple, dict[int, complex]]]:
     """
     SRS occasions of a CSI v3.1 file (``csi_per_rb.csv`` or its ``.gz`` cut), of the UE ``want`` (RNTI as an int) or
     of all UEs: (time, (frame, slot, rnti, antenna, port), {rb: estimate}), RBs of zero estimate left out. The time
