@@ -1,4 +1,7 @@
-sphinx>=7.0.0
+Sphinx==7.3.7
+sphinxcontrib-devhelp==1.0.5
+sphinxcontrib-htmlhelp==2.0.4
 furo>=2024.8.6
-myst-parser>=3.0.0
+myst-parser==3.0.1
 nbconvert>=7.16.6
+
