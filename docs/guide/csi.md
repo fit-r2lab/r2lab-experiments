@@ -72,7 +72,7 @@ memory buffer, and never blocks on I/O; a separate thread writes the buffer to a
 | UE identification | RNTI of the SRS PDU | RNTI of the FAPI `srs_context` (0 if absent) |
 | Buffer | ring of 1 M rows, priority-inheritance mutex shared with L1, O(1) swap at flush | two pre-allocated buffers of 1 M rows, swapped at flush |
 | Writer | thread pinned on `CSI_FLUSH_CORE` | same, plus `fdatasync` and `posix_fadvise(DONTNEED)` after each flush |
-| Images | `r2labuser/oai-gnb-csi`, built from the weekly OAI tag | `r2labuser/ocudu-gnb-csi`, `r2labuser/ocudu-du-csi` |
+| Images | `r2labuser/oai-gnb-csi`, built from the weekly OAI tag; O-RAN 7.2 from 2026.w48: `ghcr.io/ifran-project/oai-gnb-fhi72-csi` ([duranta-images](https://github.com/ifran-project/duranta-images)) | `r2labuser/ocudu-gnb-csi`, `r2labuser/ocudu-du-csi` |
 
 Both write the same **CSV v3.1** format (`csi_per_rb.csv`):
 
