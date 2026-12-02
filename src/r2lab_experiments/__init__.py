@@ -10,7 +10,8 @@ OAI, and triggers handovers itself.
 - ``OCUDU_CHARTS``: the OCUDU gNB and DU charts of IFRAN with the O-RAN 7.2 fronthaul (SR-IOV VF, 1G hugepages, VF
   and CPU placeholders replaced at start), and the OCUDU templates that apply both the CSI logger SRS and the O-RAN 7.2
   edits (no ru_sdr section with ru_ofh, DPDK hal section, SSB power).
-- ``name_oai_fhi72_csi_images``: NADOR 1.1.1 knows no CSI image for the O-RAN 7.2 OAI image.
+- ``name_oai_fhi72_csi_images``: NADOR 1.1.1 knows no CSI image for the O-RAN 7.2 OAI image (duranta-images on GHCR
+  for the tags of ``DURANTA_IMAGES_BUILDS``).
 - ``use_ocudu_fhi72_files``: NADOR 1.1.1 renders OCUDU components that log CSI with its own templates, which do not
   apply the O-RAN 7.2 edits.
 - ``r2lab_experiments.handover.run_handover``: triggers an F1 handover and reports it with NADOR's HandoverWatch.
@@ -39,10 +40,18 @@ ASSETS = files(__name__) / "assets"
 OAI_CHARTS = ASSETS / "ran" / "oai"
 OCUDU_CHARTS = ASSETS / "ran" / "ocudu"
 
-# O-RAN 7.2 OAI image -> its CSI logger build (R2Lab OAI CI, oai-csi-logging), same tag
+# O-RAN 7.2 OAI image -> its CSI logger build (oai-csi-logging), same OAI tag
 OAI_FHI72_CSI_REPOSITORIES = {
     "docker.io/oaisoftwarealliance/oai-gnb-fhi72": "docker.io/r2labuser/oai-gnb-fhi72-csi",
     "docker.io/r2labuser/oai-gnb-fhi72": "docker.io/r2labuser/oai-gnb-fhi72-csi",
+}
+
+# Duranta tags built by ifran-project/duranta-images (Ubuntu images, GHCR) -> commit of the build: their CSI image is
+# ghcr.io/ifran-project/oai-gnb-fhi72-csi:<tag>-sha-<commit> (see the publication record of the build). The other
+# tags keep the image of the R2Lab OAI CI (OAI_FHI72_CSI_REPOSITORIES, Rocky 9, up to 2026.w48).
+DURANTA_IMAGES_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72-csi"
+DURANTA_IMAGES_BUILDS = {
+    "2026.w48": "5eb5979d5966d5f59e202a8c1e2af3110935f005",
 }
 
 
@@ -83,9 +92,14 @@ def name_oai_fhi72_csi_images(ran, config) -> list[str]:
         if component.image is None or str(component.implementation) != "oai":
             continue
         repository = OAI_FHI72_CSI_REPOSITORIES.get(component.image.repository)
-        if repository is not None:
-            component.image = component.image.model_copy(update={"repository": repository})
-            changed.append(name)
+        if repository is None:
+            continue
+        update = {"repository": repository}
+        commit = DURANTA_IMAGES_BUILDS.get(component.image.image_tag)
+        if commit is not None:
+            update = {"repository": DURANTA_IMAGES_REPOSITORY, "image_tag": f"{component.image.image_tag}-sha-{commit}"}
+        component.image = component.image.model_copy(update=update)
+        changed.append(name)
     return changed
 
 
