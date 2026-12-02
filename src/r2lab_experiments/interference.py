@@ -604,6 +604,31 @@ def section_windows(run_directory: str | Path) -> dict[str, tuple[float, float]]
     }
 
 
+def run_settings(run_directory: str | Path) -> dict[str, Any]:
+    """
+    Settings of an interference run, read from its files, for its analysis whatever the notebook ran since:
+    ``SCENARIO``, ``DIRECTIONS`` and ``CLIENT`` (``scenario.json``), ``INTERFERENCE_SETTINGS`` and ``EMISSION_BANDS``
+    (``interference.json``), ``windows`` (emission windows, ``interference_windows.json``) and ``spectra``
+    (``spectra.json``). A file the run does not have leaves its names out.
+    """
+    directory = Path(run_directory)
+    read = lambda name: json.loads((directory / name).read_text()) if (directory / name).exists() else None
+    settings: dict[str, Any] = {}
+    if (scenario := read("scenario.json")) is not None:
+        settings["SCENARIO"] = scenario
+        settings["DIRECTIONS"] = list(dict.fromkeys(test["direction"] for test in scenario))
+        settings["CLIENT"] = scenario[0]["client"] if scenario else None
+    if (interference := read("interference.json")) is not None:
+        settings["INTERFERENCE_SETTINGS"] = {k: v for k, v in interference.items() if k != "command"}
+        if "emission_bands_hz" in interference:
+            settings["EMISSION_BANDS"] = [tuple(band) for band in interference["emission_bands_hz"]]
+    if (windows := read("interference_windows.json")) is not None:
+        settings["windows"] = windows
+    if (spectra := read("spectra.json")) is not None:
+        settings["spectra"] = spectra
+    return settings
+
+
 def _series_name(query: str, metric: dict[str, str]) -> str:
     """Name of an exported Prometheus series: query, metric name and its rnti/ue_name/imsi labels when present."""
     label = ",".join(f"{k}={metric[k]}" for k in ("rnti", "ue_name", "imsi") if metric.get(k))
@@ -703,6 +728,75 @@ def i0_contrast(
         for section, v in sums.items()
         if v[True] and v[False]
     }
+
+
+# OAI gNB log lines: the uplink statistics of each UE (about every 1.3 s), its power headroom, the UL failures and the
+# random accesses. ANSI colours removed first.
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_OAI_ULSCH = re.compile(
+    r"UE ([0-9a-f]{4}): ulsch_rounds .*?ulsch_DTX (\d+), BLER ([\d.]+) MCS \(\d+\) (\d+) .*?NPRB (\d+)\s+SNR ([-\d.]+)"
+    r".*?RSSI ([-\d.]+)"
+)
+# newer OAI versions add "PCI <n> CellID <n>" after the RNTI
+_OAI_PH = re.compile(r"UE RNTI ([0-9a-f]{4}) .*?(in-sync|out-of-sync) PH (-?\d+) dB PCMAX (-?\d+) dBm")
+_OAI_UL_FAILURE = re.compile(r"UE ([0-9a-f]{4}): Detected UL Failure on PUSCH")
+_OAI_RANDOM_ACCESS = re.compile(r"TC-RNTI ([0-9a-f]{4}): initiating RA procedure")
+
+
+def gnb_ul_stats(run_directory: str | Path) -> dict[str, list[dict[str, Any]]]:
+    """
+    Uplink statistics of the OAI gNB per UE, from the logs of a run (``logs/loki.jsonl``), with their time (epoch):
+
+    - ``ulsch``: per statistics line, RNTI, ``bler``, ``mcs``, ``nprb`` (PRBs of the last allocation), ``snr`` (PUSCH
+      SNR, dB), ``rssi`` (received power on the allocation, dBFS) and ``dtx`` (PUSCH DTX so far);
+    - ``ph``: per UE line, RNTI, ``ph`` (power headroom, dB), ``pcmax`` (dBm) and ``in_sync``;
+    - ``events``: ``ul_failure`` (the gNB stops scheduling the UE: it attaches again with another RNTI), once per UE
+      and failure, and ``random_access`` (a UE starts attaching, with its new RNTI).
+
+    Empty lists without logs or for another RAN.
+    """
+    stats: dict[str, list[dict[str, Any]]] = {"ulsch": [], "ph": [], "events": []}
+    path = Path(run_directory) / "logs" / "loki.jsonl"
+    if not path.exists():
+        return stats
+    failed: dict[str, float] = {}
+    with path.open() as fp:
+        for line in fp:
+            try:
+                entry = json.loads(line)
+                t = int(entry["timestamp_ns"]) / 1e9
+                text = _ANSI.sub("", entry.get("line", ""))
+            except (ValueError, KeyError, TypeError):
+                continue
+            if match := _OAI_ULSCH.search(text):
+                rnti, dtx, bler, mcs, nprb, snr, rssi = match.groups()
+                stats["ulsch"].append(
+                    {
+                        "t": t,
+                        "rnti": rnti,
+                        "bler": float(bler),
+                        "mcs": int(mcs),
+                        "nprb": int(nprb),
+                        "snr": float(snr),
+                        "rssi": float(rssi),
+                        "dtx": int(dtx),
+                    }
+                )
+            elif match := _OAI_PH.search(text):
+                rnti, sync, ph, pcmax = match.groups()
+                stats["ph"].append(
+                    {"t": t, "rnti": rnti, "ph": int(ph), "pcmax": int(pcmax), "in_sync": sync == "in-sync"}
+                )
+            elif match := _OAI_UL_FAILURE.search(text):
+                rnti = match.group(1)
+                if t - failed.get(rnti, -math.inf) > 5:  # the gNB repeats it at each further DTX
+                    stats["events"].append({"t": t, "kind": "ul_failure", "rnti": rnti})
+                failed[rnti] = t
+            elif match := _OAI_RANDOM_ACCESS.search(text):
+                stats["events"].append({"t": t, "kind": "random_access", "rnti": match.group(1)})
+    for rows in stats.values():
+        rows.sort(key=lambda row: row["t"])
+    return stats
 
 
 def select_series(names: Iterable[str], pattern: str, rnti: str | None = None) -> list[str]:
