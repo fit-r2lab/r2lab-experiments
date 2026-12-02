@@ -37,9 +37,11 @@ recovery section, and a fit node can show the spectrum. The noise generator is t
 POS server that the notebook adds to the deployment (`sopnode-f1` with Benetel, `sopnode-f2` with AW2S) for noise of
 tens of MHz, or the USRP of a fit node (B210 on fit02, B205mini on fit08) for narrower noise. The notebooks explain the
 configuration (USRP, frequency, width, gain, waveform), and analyze the run whatever the settings: impact summary of
-the iperf UE (throughput, MCS, BLER, CQI, power headroom, I0 per section), time series around the emission, Grafana
-annotations, RAN metrics per section, signal and noise per resource block from the CSI (RBs hit against the RBs
-emitted, UE power), spectrum of the whole carrier, and the comparison of the runs of `results/` with their settings.
+the iperf UE (throughput, MCS, BLER, CQI, power headroom, I0 in and out of the emission, per section), time series
+around the emission, the uplink seen by the OAI gNB (received power, SNR, MCS, power headroom, UL failures, from its
+log), Grafana annotations, RAN metrics per section, signal and noise per resource block from the CSI (RBs hit against
+the RBs emitted, UE power), spectrum of the whole carrier, and the comparison of the runs of `results/` with their
+settings.
 
 The guides of `docs/guide/` explain what the notebooks measure and check, and the notebooks link to them: the CSI
 ([CSI guide](docs/guide/csi.md)) and the F1 handover ([procedure](docs/guide/handover-procedure.rst), how
@@ -93,7 +95,11 @@ the UEs and frees the POS nodes.
   on the R2Lab gateway for the N320/N300 power and the fit nodes, `uhd_siggen` noise generator on the noise server or
   the fit node, `uhd_rx_cfile` spectrum snapshots or `uhd_fft` in VNC), and the analysis of the run artifacts
   (sections, Prometheus means and time series, iperf throughput per section, emission bands of each waveform, signal
-  and noise per RB from the CSI and RBs hit, run summaries, Grafana annotations).
+  and noise per RB from the CSI and RBs hit, uplink statistics of the OAI gNB from its logs, run summaries, Grafana
+  annotations).
+
+- `r2lab_experiments.outputs.record_outputs`: saves with each run what the notebook prints and the figures it shows
+  from the run on (`<run directory>/notebook/outputs.txt` and `figures/`); `stop_outputs` stops it before a new test.
 
 - `r2lab_experiments.ue.connect_ues`: connects the COTS UEs and waits for the PDU session of each one in the log of
   the Open5GS SMF, then disconnects and connects again a UE without session. The R2Lab radio API accepts a connect
@@ -122,6 +128,36 @@ PATH=.venv/bin:$PATH sh docs/convert.sh
 .venv/bin/python -m sphinx -W -b html docs docs/_build/html
 ```
 
+## Running again without deploying again
+
+A deployment takes long; once the network runs, the notebooks run their test again without it. In each notebook,
+**Execute Cell and Below** from one of these cells (the execution stops by itself before the end of the experiment,
+whose cells release the nodes):
+
+| To | Cell | Notebooks |
+|---|---|---|
+| run the test again, with other settings | `retest` (before the iperf test): change the settings in the cells after it | iperf and 2-DU notebooks |
+| run the interference scenario again, with other settings | `intf-retest` (section 6): `RETEST = {"NOISE_GAIN": 46}`, `{"PRESET": "data"}`, `{"INTERFERENCE": False}` (reference run)... | `-interference` |
+| analyse a run again, the last one or another one of `results/` | the first cell of the analysis (section 8): set `output_directory` to the run; its settings are read from its files | `-interference` |
+| try another OAI image | `ran-redeploy` (section 4): `OAI_TAG = "<tag>"`; the RAN is uninstalled, deployed again with this tag, the monitoring follows, the UEs attach again | OAI with Benetel RUs |
+
+These cells load the code of this repository again: after a `git pull` or a `git apply`, revert the notebook to its
+version on disk (VS Code: **File: Revert File**, without saving it before), then run from one of them; the kernel
+keeps the deployment. The USRPs, the noise server, the carrier and the gNB configuration of the deployment model need
+a new deployment (Run All): each IFRAN manager copies the model of the stage before it when it is created.
+
 ## Results
 
-Each experiment writes its artifacts under `notebooks/<name>/results/`, which is not committed.
+Each run writes its directory under `notebooks/<name>/results/` (`iperf-<time>` or `interference-<time>`), which is
+not committed:
+
+- the artifacts of NADOR: sections and timeline (`timeline_summary.json`), Prometheus export, Loki logs
+  (`logs/loki.jsonl`), CSI cut per section (`csi/<component>/by_window/section/`), metadata of the run;
+- the iperf report of each test (`<test name>.json`) and the scenario (`scenario.json`);
+- for the interference runs, their settings (`interference.json`), emission windows, spectra and impact summary
+  (`impact.json`), which the comparison of runs reads;
+- what the notebook prints and the figures it shows from the run on: `notebook/outputs.txt` (with a line per cell) and
+  `notebook/figures/` (one PNG per figure, named after its title). An analysis run again on the same run adds to them.
+
+To look at a run again: in the interference notebooks, set `output_directory` in the first cell of the analysis; in
+the other notebooks, in the summary cell after the test.

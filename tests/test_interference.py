@@ -811,3 +811,61 @@ def test_i0_contrast(tmp_path):
     (tmp_path / "prometheus_timeseries.csv").write_text("\n".join(rows) + "\n")
     contrast = interference.i0_contrast(tmp_path, range(40, 90), edge_rbs=2)
     assert contrast == pytest.approx({"uplink_baseline": 0.0, "uplink_interference": 10.0})
+
+
+def test_gnb_ul_stats(tmp_path):
+    """OAI gNB log lines (as Loki exports them, with ANSI colours): statistics, power headroom, failures, accesses."""
+    lines = [
+        (
+            1.0,
+            (
+                "UE 302a: ulsch_rounds 107525/8068/1006/992, ulsch_errors 964, ulsch_DTX 170, BLER 0.10058 MCS (1) 19 "
+                "(Qm 6 deltaMCS 0) NPRB 133 SNR 29.7 (+0.7) RSSI -29.3 CCE fail 0"
+            ),
+        ),
+        (1.1, "UE RNTI 302a CU-UE-ID 1 in-sync PH 40 dB PCMAX 21 dBm"),
+        (1.2, "UE RNTI c9d4 PCI 0 CellID 1 CU-UE-ID 2 in-sync PH 21 dB PCMAX 21 dBm, average RSRP -88 (32 meas)"),
+        (
+            2.0,
+            "\x1b[0m\x1b[93m[NR_MAC]  883.13 UE 302a: Detected UL Failure on PUSCH after 10 PUSCH DTX, stopping scheduling",
+        ),
+        (
+            2.1,
+            "\x1b[0m\x1b[93m[NR_MAC]  883.18 UE 302a: Detected UL Failure on PUSCH after 11 PUSCH DTX, stopping scheduling",
+        ),
+        (
+            2.3,
+            "\x1b[0m\x1b[32m[NR_MAC] 911.19 UE RA-RNTI 010b TC-RNTI 5e33: initiating RA procedure for RAPID 39 with TA 4 units",
+        ),
+        (3.0, "UE 302a: dlsch_rounds 255111/5270/176, dlsch_errors 0"),
+    ]
+    (tmp_path / "logs").mkdir()
+    with (tmp_path / "logs" / "loki.jsonl").open("w") as fp:
+        for t, line in lines:
+            fp.write(json.dumps({"timestamp_ns": str(int(t * 1e9)), "labels": {"app": "oai-gnb"}, "line": line}) + "\n")
+    stats = interference.gnb_ul_stats(tmp_path)
+    assert stats["ulsch"] == [
+        {"t": 1.0, "rnti": "302a", "bler": 0.10058, "mcs": 19, "nprb": 133, "snr": 29.7, "rssi": -29.3, "dtx": 170}
+    ]
+    assert [(r["rnti"], r["ph"], r["pcmax"], r["in_sync"]) for r in stats["ph"]] == [
+        ("302a", 40, 21, True),
+        ("c9d4", 21, 21, True),
+    ]
+    assert [(e["kind"], e["rnti"]) for e in stats["events"]] == [("ul_failure", "302a"), ("random_access", "5e33")]
+    assert interference.gnb_ul_stats(tmp_path / "missing") == {"ulsch": [], "ph": [], "events": []}
+
+
+def test_run_settings(tmp_path):
+    """The settings of a run come from its files, whatever the notebook ran since."""
+    scenario = [
+        {"name": "qhat01_uplink", "client": "qhat01", "direction": "uplink", "duration": 160},
+        {"name": "qhat01_downlink", "client": "qhat01", "direction": "downlink", "duration": 160},
+    ]
+    (tmp_path / "scenario.json").write_text(json.dumps(scenario))
+    settings = {"interference": True, "waveform": "gaussian", "emission_bands_hz": [[3416.64e6, 3447.36e6]]}
+    (tmp_path / "interference.json").write_text(json.dumps(settings | {"command": "uhd_siggen ..."}))
+    got = interference.run_settings(tmp_path)
+    assert got["DIRECTIONS"] == ["uplink", "downlink"] and got["CLIENT"] == "qhat01"
+    assert got["EMISSION_BANDS"] == [(3416.64e6, 3447.36e6)]
+    assert "command" not in got["INTERFERENCE_SETTINGS"]
+    assert "windows" not in got and "spectra" not in got  # files the run does not have
