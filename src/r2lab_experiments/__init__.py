@@ -51,8 +51,31 @@ OAI_FHI72_CSI_REPOSITORIES = {
 # tags keep the image of the R2Lab OAI CI (OAI_FHI72_CSI_REPOSITORIES, Rocky 9, up to 2026.w48).
 DURANTA_IMAGES_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72-csi"
 DURANTA_IMAGES_BUILDS = {
-    "2026.w48": "5eb5979d5966d5f59e202a8c1e2af3110935f005",
+    "2026.w48": "8f89a533f76d57af009903d07b6bef868169d784",
 }
+# The same 7.2 build without CSI logger (OAI patches and DPDK of duranta-images): NADOR gives it to the 7.2 radios that
+# do not log CSI (the image without "-csi", same tag), and name_oai_fhi72_csi_images its CSI image to the others.
+DURANTA_IMAGES_FHI72_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72"
+# The OAI images of duranta-images: tagged <Duranta tag>-sha-<commit> (duranta_images_tag)
+DURANTA_IMAGES_REPOSITORIES = (
+    "ghcr.io/ifran-project/oai-gnb-csi",
+    DURANTA_IMAGES_FHI72_REPOSITORY,
+    DURANTA_IMAGES_REPOSITORY,
+)
+
+
+def duranta_images_tag(oai_tag: str) -> str:
+    """Tag of the duranta-images build of a Duranta tag (``DURANTA_IMAGES_BUILDS``)."""
+    if oai_tag not in DURANTA_IMAGES_BUILDS:
+        raise ValueError(
+            f"No duranta-images build of {oai_tag} in DURANTA_IMAGES_BUILDS: {list(DURANTA_IMAGES_BUILDS)}"
+        )
+    return f"{oai_tag}-sha-{DURANTA_IMAGES_BUILDS[oai_tag]}"
+
+
+def oai_image_tag(repository: str, oai_tag: str) -> str:
+    """Tag of an OAI image for a Duranta tag: the duranta-images build for its repositories, else the tag itself."""
+    return duranta_images_tag(oai_tag) if repository in DURANTA_IMAGES_REPOSITORIES else oai_tag
 
 
 def oai_rendered_files() -> list[str]:
@@ -91,13 +114,20 @@ def name_oai_fhi72_csi_images(ran, config) -> list[str]:
         component = ran.deployment_model.ran.components[name]
         if component.image is None or str(component.implementation) != "oai":
             continue
+        if component.image.repository == DURANTA_IMAGES_FHI72_REPOSITORY:
+            # duranta-images: the CSI image of the same build has the same tag
+            component.image = component.image.model_copy(update={"repository": DURANTA_IMAGES_REPOSITORY})
+            changed.append(name)
+            continue
         repository = OAI_FHI72_CSI_REPOSITORIES.get(component.image.repository)
         if repository is None:
             continue
         update = {"repository": repository}
-        commit = DURANTA_IMAGES_BUILDS.get(component.image.image_tag)
-        if commit is not None:
-            update = {"repository": DURANTA_IMAGES_REPOSITORY, "image_tag": f"{component.image.image_tag}-sha-{commit}"}
+        if component.image.image_tag in DURANTA_IMAGES_BUILDS:
+            update = {
+                "repository": DURANTA_IMAGES_REPOSITORY,
+                "image_tag": duranta_images_tag(component.image.image_tag),
+            }
         component.image = component.image.model_copy(update=update)
         changed.append(name)
     return changed

@@ -1,7 +1,14 @@
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
-from r2lab_experiments import DURANTA_IMAGES_BUILDS, DURANTA_IMAGES_REPOSITORY, name_oai_fhi72_csi_images
+from r2lab_experiments import (
+    DURANTA_IMAGES_BUILDS,
+    DURANTA_IMAGES_FHI72_REPOSITORY,
+    DURANTA_IMAGES_REPOSITORY,
+    duranta_images_tag,
+    name_oai_fhi72_csi_images,
+    oai_image_tag,
+)
 
 
 @dataclass(frozen=True)
@@ -42,3 +49,17 @@ def test_csi_image_is_kept():
     ran = _ran(image)
     assert name_oai_fhi72_csi_images(ran, _config()) == []
     assert ran.deployment_model.ran.components["du01"].image == image
+
+
+def test_duranta_images_fhi72_gets_the_csi_image_of_the_same_build():
+    tag = duranta_images_tag(next(iter(DURANTA_IMAGES_BUILDS)))
+    ran = _ran(Image(DURANTA_IMAGES_FHI72_REPOSITORY, tag))
+    assert name_oai_fhi72_csi_images(ran, _config()) == ["du01"]
+    assert ran.deployment_model.ran.components["du01"].image == Image(DURANTA_IMAGES_REPOSITORY, tag)
+
+
+def test_duranta_images_tag_and_oai_image_tag():
+    oai_tag, commit = next(iter(DURANTA_IMAGES_BUILDS.items()))
+    assert duranta_images_tag(oai_tag) == f"{oai_tag}-sha-{commit}"
+    assert oai_image_tag(DURANTA_IMAGES_FHI72_REPOSITORY, oai_tag) == duranta_images_tag(oai_tag)
+    assert oai_image_tag("docker.io/oaisoftwarealliance/oai-gnb", oai_tag) == oai_tag
