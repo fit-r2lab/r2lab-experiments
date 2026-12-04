@@ -65,4 +65,5 @@ def test_duranta_images_tag_and_oai_image_tag():
     assert oai_image_tag(DURANTA_IMAGES_FHI72_REPOSITORY, oai_tag) == duranta_images_tag(oai_tag)
     assert oai_image_tag("docker.io/oaisoftwarealliance/oai-gnb", oai_tag) == oai_tag
     assert oai_image_tag(DURANTA_IMAGES_AW2S_REPOSITORY, oai_tag) == duranta_images_tag(oai_tag)
-    assert oai_image_tag("images.theblueprintfactory.org/r2lab/oai-gnb-aw2s", oai_tag) == duranta_images_tag(oai_tag)
+    aw2s_without_csi = DURANTA_IMAGES_AW2S_REPOSITORY.removesuffix("-csi")
+    assert oai_image_tag(aw2s_without_csi, oai_tag) == duranta_images_tag(oai_tag)
