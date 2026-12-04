@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 from r2lab_experiments import (
+    DURANTA_IMAGES_AW2S_REPOSITORY,
     DURANTA_IMAGES_BUILDS,
     DURANTA_IMAGES_FHI72_REPOSITORY,
     DURANTA_IMAGES_REPOSITORY,
@@ -63,3 +64,5 @@ def test_duranta_images_tag_and_oai_image_tag():
     assert duranta_images_tag(oai_tag) == f"{oai_tag}-sha-{commit}"
     assert oai_image_tag(DURANTA_IMAGES_FHI72_REPOSITORY, oai_tag) == duranta_images_tag(oai_tag)
     assert oai_image_tag("docker.io/oaisoftwarealliance/oai-gnb", oai_tag) == oai_tag
+    assert oai_image_tag(DURANTA_IMAGES_AW2S_REPOSITORY, oai_tag) == duranta_images_tag(oai_tag)
+    assert oai_image_tag("images.theblueprintfactory.org/r2lab/oai-gnb-aw2s", oai_tag) == duranta_images_tag(oai_tag)

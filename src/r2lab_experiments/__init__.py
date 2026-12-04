@@ -51,16 +51,22 @@ OAI_FHI72_CSI_REPOSITORIES = {
 # tags keep the image of the R2Lab OAI CI (OAI_FHI72_CSI_REPOSITORIES, Rocky 9, up to 2026.w48).
 DURANTA_IMAGES_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72-csi"
 DURANTA_IMAGES_BUILDS = {
-    "2026.w48": "8f89a533f76d57af009903d07b6bef868169d784",
+    "2026.w48": "e5b933b61fa1ddc61c43b4107c089d6f70fed961",
 }
 # The same 7.2 build without CSI logger (OAI patches and DPDK of duranta-images): NADOR gives it to the 7.2 radios that
 # do not log CSI (the image without "-csi", same tag), and name_oai_fhi72_csi_images its CSI image to the others.
 DURANTA_IMAGES_FHI72_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72"
+# AW2S images of duranta-images: they hold the proprietary AW2S library (libori.so), so they are only in the R2Lab
+# registry, which answers only inside the Inria and private networks (anonymous pulls from the testbed nodes). NADOR
+# gives a component without CSI the image without "-csi", with the same tag.
+DURANTA_IMAGES_AW2S_REPOSITORY = "images.theblueprintfactory.org/r2lab/oai-gnb-aw2s-csi"
 # The OAI images of duranta-images: tagged <Duranta tag>-sha-<commit> (duranta_images_tag)
 DURANTA_IMAGES_REPOSITORIES = (
     "ghcr.io/ifran-project/oai-gnb-csi",
     DURANTA_IMAGES_FHI72_REPOSITORY,
     DURANTA_IMAGES_REPOSITORY,
+    "images.theblueprintfactory.org/r2lab/oai-gnb-aw2s",
+    DURANTA_IMAGES_AW2S_REPOSITORY,
 )
 
 
