@@ -37,7 +37,6 @@ from typing import Any
 __all__ = [
     "CSI_INT16_LIMIT",
     "FIT_USRPS",
-    "N3XX_ADDRESSES",
     "N3XX_USRPS",
     "UHD_ENVIRONMENT",
     "WAVEFORMS",
@@ -59,22 +58,18 @@ __all__ = [
     "section_windows",
     "spectrum_snapshot",
     "ue_sections",
+    "wait_n3xx_rfnoc",
     "wait_usrp",
 ]
 
 GATEWAY = "faraday.inria.fr"
 # Fit nodes with a USRP used by the 5g_ansible interference scenario (deploy.sh get_fit_info)
 FIT_USRPS = {"b210": 2, "b205mini": 8}
-# UHD device arguments of the R2Lab N300 and N320, as in 5g_ansible (roles/scenarios/interference/run): the N300 data
-# and management address can swap at boot (SFP0/SFP1); 192.168.235.103 is the one that answered with UHD 4.7
+# UHD device arguments of the R2Lab N300 and N320, as in 5g_ansible (roles/scenarios/interference/run): each one has
+# a fixed management and data address on 192.168.3.0/24
 N3XX_USRPS = {
-    "n300": "product=n300,serial=31D98C7,addr=192.168.235.103,mgmt_addr=192.168.235.103",
-    "n320": "product=n320,serial=31B3A77,addr=192.168.235.105,mgmt_addr=192.168.235.105,master_clock_rate=245.76e6",
-}
-# Each N3xx answers on one of two addresses (5g_ansible n3xx_ip_swap): the first of N3XX_USRPS, or the other one
-N3XX_ADDRESSES = {
-    "n300": ("192.168.235.103", "192.168.235.104"),
-    "n320": ("192.168.235.105", "192.168.235.106"),
+    "n300": "product=n300,serial=31D98C7,addr=192.168.3.151,mgmt_addr=192.168.3.151",
+    "n320": "product=n320,serial=31B3A77,addr=192.168.3.152,mgmt_addr=192.168.3.152,master_clock_rate=245.76e6",
 }
 # UHD 4.7 and GNU Radio built in /usr/local by the uhd_gnuradio role: GNU Radio must use this libuhd, not a system one
 # (5g_ansible), and its Python modules, which the Debian layout puts in /usr/local/lib/python3/dist-packages
@@ -240,34 +235,24 @@ async def wait_usrp(ssh: list[str], usrp_args: str, *, timeout: float = 600, per
             await asyncio.sleep(period)
 
 
-def n3xx_args(usrp: str, address: str) -> str:
-    """UHD arguments of an R2Lab N300/N320 at one of its addresses (``addr`` and ``mgmt_addr``)."""
-    return re.sub(r"(?<=addr=)[0-9.]+", address, N3XX_USRPS[usrp])
-
-
-async def find_n3xx_args(ssh: list[str], usrp: str, *, timeout: float = 180, rounds: int = 4, pause: float = 60) -> str:
+async def wait_n3xx_rfnoc(ssh: list[str], usrp: str, *, timeout: float = 180, rounds: int = 4, pause: float = 60) -> str:
     """
-    UHD arguments of the N300/N320 at the address where it works from the host of ``ssh``, as 5g_ansible retries the
-    other address of the device. ``uhd_find_devices`` finds the device at both addresses, but only one carries its
-    data: ``uhd_usrp_probe`` creates the RFNoC graph, as ``uhd_siggen`` does ("Failure to create rfnoc_graph",
-    "Connection refused" at the other address). Tries the addresses of ``N3XX_ADDRESSES`` in turn.
+    Wait until the N300/N320 creates its RFNoC graph from the host of ``ssh``, as ``uhd_siggen`` does, and return the
+    ``uhd_usrp_probe`` output.
 
     The device answers ``uhd_find_devices`` before its data links are up: right after it starts, the RFNoC graph
-    fails at both addresses ("Connection refused", "Timed out getting recv buff for management transaction").
-    The addresses are tried again for ``rounds`` rounds, ``pause`` seconds apart.
+    fails ("Connection refused", "Timed out getting recv buff for management transaction").
+    The probe is tried again for ``rounds`` rounds, ``pause`` seconds apart.
     """
     errors = []
     for round_ in range(1, rounds + 1):
-        for address in N3XX_ADDRESSES[usrp]:
-            args = n3xx_args(usrp, address)
-            try:
-                await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(args)}"], timeout)
-                return args
-            except RuntimeError as exc:
-                errors.append(f"round {round_}, {address}: {str(exc)[-600:]}")
+        try:
+            return await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(N3XX_USRPS[usrp])}"], timeout)
+        except RuntimeError as exc:
+            errors.append(f"round {round_}: {str(exc)[-600:]}")
         if round_ < rounds:
             await asyncio.sleep(pause)
-    raise RuntimeError(f"{usrp}: no address creates the RFNoC graph in {rounds} rounds\n" + "\n".join(errors[-2:]))
+    raise RuntimeError(f"{usrp}: no RFNoC graph in {rounds} rounds\n" + "\n".join(errors[-2:]))
 
 
 async def power_off_fit_node(slice_name: str, fit_number: int) -> str:

@@ -282,8 +282,8 @@ def test_power_n3xx_and_wait_usrp(monkeypatch):
     assert calls == ["rhubarbe pdu on n320"]
     with pytest.raises(ValueError):
         asyncio.run(interference.power_n3xx("s", "x310", on=True))
-    assert asyncio.run(interference.wait_usrp(["ssh", "h"], "addr=192.168.235.105", period=0)) == "ok"
-    assert calls[-1].endswith("uhd_find_devices --args addr=192.168.235.105")
+    assert asyncio.run(interference.wait_usrp(["ssh", "h"], "addr=192.168.3.152", period=0)) == "ok"
+    assert calls[-1].endswith("uhd_find_devices --args addr=192.168.3.152")
 
 
 def test_prepare_fit_node_downloads_missing_uhd_images(monkeypatch):
@@ -625,37 +625,7 @@ def test_snr_fluctuation_ignores_the_drift():
     assert interference.snr_fluctuation_db({1: 1.0}, {1: 2.0}) == 0.0
 
 
-def test_n3xx_args_at_each_address():
-    assert interference.n3xx_args("n320", "192.168.235.106") == (
-        "product=n320,serial=31B3A77,addr=192.168.235.106,mgmt_addr=192.168.235.106,master_clock_rate=245.76e6"
-    )
-    assert interference.n3xx_args("n300", "192.168.235.104").endswith("addr=192.168.235.104,mgmt_addr=192.168.235.104")
-    assert interference.n3xx_args("n320", interference.N3XX_ADDRESSES["n320"][0]) == interference.N3XX_USRPS["n320"]
-
-
-@pytest.mark.parametrize(
-    ("working", "probed"),
-    [
-        ("192.168.235.106", ["192.168.235.105", "192.168.235.106"]),  # the run of 2026-11-29: .105 refused
-        ("192.168.235.105", ["192.168.235.105"]),
-    ],
-)
-def test_find_n3xx_args_tries_the_other_address(monkeypatch, working, probed):
-    tried = []
-
-    async def run(args, timeout):
-        address = args[-1].split("addr=")[1].split(",")[0]
-        tried.append(address)
-        if address != working:
-            raise RuntimeError("RuntimeError: Failure to create rfnoc_graph.")
-        return "probe ok"
-
-    monkeypatch.setattr(interference, "_run", run)
-    args = asyncio.run(interference.find_n3xx_args(["ssh", "root@sopnode-f1"], "n320"))
-    assert args == interference.n3xx_args("n320", working) and tried == probed
-
-
-def test_find_n3xx_args_fails_at_both_addresses(monkeypatch):
+def test_wait_n3xx_rfnoc_fails_after_its_rounds(monkeypatch):
     calls = []
 
     async def run(args, timeout):
@@ -667,18 +637,18 @@ def test_find_n3xx_args_fails_at_both_addresses(monkeypatch):
 
     monkeypatch.setattr(interference, "_run", run)
     monkeypatch.setattr(interference.asyncio, "sleep", sleep)
-    with pytest.raises(RuntimeError, match="no address creates the RFNoC graph in 3 rounds"):
-        asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n300", rounds=3, pause=60))
-    assert [c for c in calls if c == 60] == [60, 60] and len(calls) == 3 * 2 + 2
+    with pytest.raises(RuntimeError, match="no RFNoC graph in 3 rounds"):
+        asyncio.run(interference.wait_n3xx_rfnoc(["ssh", "x"], "n300", rounds=3, pause=60))
+    assert [c for c in calls if c == 60] == [60, 60] and len(calls) == 3 + 2
 
 
-def test_find_n3xx_args_waits_for_the_data_links(monkeypatch):
-    """Right after the device starts, both addresses fail; one works a round later (2026-11-29, aw2s notebook)."""
+def test_wait_n3xx_rfnoc_waits_for_the_data_links(monkeypatch):
+    """Right after the device starts, the RFNoC graph fails; it works a round later (2026-11-29, aw2s notebook)."""
     probes = []
 
     async def run(args, timeout):
-        probes.append(args[-1].split("addr=")[1].split(",")[0])
-        if len(probes) < 4:
+        probes.append(args[-1])
+        if len(probes) < 2:
             raise RuntimeError("Timed out getting recv buff for management transaction")
         return "probe ok"
 
@@ -687,9 +657,8 @@ def test_find_n3xx_args_waits_for_the_data_links(monkeypatch):
 
     monkeypatch.setattr(interference, "_run", run)
     monkeypatch.setattr(interference.asyncio, "sleep", sleep)
-    args = asyncio.run(interference.find_n3xx_args(["ssh", "x"], "n320"))
-    assert probes == ["192.168.235.105", "192.168.235.106", "192.168.235.105", "192.168.235.106"]
-    assert args == interference.n3xx_args("n320", "192.168.235.106")
+    assert asyncio.run(interference.wait_n3xx_rfnoc(["ssh", "x"], "n320")) == "probe ok"
+    assert len(probes) == 2 and all("addr=192.168.3.152,mgmt_addr=192.168.3.152" in p for p in probes)
 
 
 def test_restart_n3xx(monkeypatch):
