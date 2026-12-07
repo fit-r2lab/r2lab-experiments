@@ -235,7 +235,9 @@ async def wait_usrp(ssh: list[str], usrp_args: str, *, timeout: float = 600, per
             await asyncio.sleep(period)
 
 
-async def wait_n3xx_rfnoc(ssh: list[str], usrp: str, *, timeout: float = 180, rounds: int = 4, pause: float = 60) -> str:
+async def wait_n3xx_rfnoc(
+    ssh: list[str], usrp: str, *, timeout: float = 180, rounds: int = 4, pause: float = 60
+) -> str:
     """
     Wait until the N300/N320 creates its RFNoC graph from the host of ``ssh``, as ``uhd_siggen`` does, and return the
     ``uhd_usrp_probe`` output.
@@ -247,7 +249,9 @@ async def wait_n3xx_rfnoc(ssh: list[str], usrp: str, *, timeout: float = 180, ro
     errors = []
     for round_ in range(1, rounds + 1):
         try:
-            return await _run([*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(N3XX_USRPS[usrp])}"], timeout)
+            return await _run(
+                [*ssh, f"{UHD_ENVIRONMENT} uhd_usrp_probe --args {shlex.quote(N3XX_USRPS[usrp])}"], timeout
+            )
         except RuntimeError as exc:
             errors.append(f"round {round_}: {str(exc)[-600:]}")
         if round_ < rounds:
