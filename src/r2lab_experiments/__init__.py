@@ -61,8 +61,13 @@ DURANTA_IMAGES_FHI72_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72"
 # registry, which answers only inside the Inria and private networks (anonymous pulls from the testbed nodes). NADOR
 # gives a component without CSI the image without "-csi", with the same tag.
 DURANTA_IMAGES_AW2S_REPOSITORY = "images.theblueprintfactory.org/r2lab/duranta/oai-gnb-aw2s-csi"
+# OAI gNB (CU-CP) and CU-UP images of duranta-images, without CSI logger: the split RAN of the CI test (ci-oai)
+DURANTA_IMAGES_GNB_REPOSITORY = "ghcr.io/ifran-project/oai-gnb"
+DURANTA_IMAGES_CUUP_REPOSITORY = "ghcr.io/ifran-project/oai-nr-cuup"
 # The OAI images of duranta-images: tagged <Duranta tag>-sha-<commit> (duranta_images_tag)
 DURANTA_IMAGES_REPOSITORIES = (
+    DURANTA_IMAGES_GNB_REPOSITORY,
+    DURANTA_IMAGES_CUUP_REPOSITORY,
     "ghcr.io/ifran-project/oai-gnb-csi",
     DURANTA_IMAGES_FHI72_REPOSITORY,
     DURANTA_IMAGES_REPOSITORY,

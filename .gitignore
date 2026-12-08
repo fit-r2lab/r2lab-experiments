@@ -7,6 +7,8 @@ results/
 .k8s-*.conf
 *_metamodel.yaml
 *_deployment_model.yaml
+# CI test (notebooks/ci-oai): status read by the CI of duranta-images
+ci-status.json
 
 # Documentation build (docs/convert.sh, sphinx-build)
 docs/notebooks/
