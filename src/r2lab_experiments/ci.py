@@ -1,11 +1,14 @@
 """
 Test of a duranta-images build on the testbed, run by the CI of duranta-images (notebooks/ci-oai).
 
-``reserve_testbed`` reserves R2Lab and the POS servers of the test for one hour with IFRAN (``reserve_*`` with
+``reserve_testbed`` reserves R2Lab with its API, then the POS servers of the test with IFRAN (``reserve_nodes`` with
 ``force=True``: the deployment model keeps ``attempt_reservation: false``, so that ``provision`` does not reserve a
-second time). A refused reservation means that someone else holds the testbed: ``TestbedBusy`` is raised and the
-status file tells the CI to postpone the test, not to report a failure. IFRAN cannot release a reservation: the ones
-made before a refusal stay until they expire.
+second time). A lease of the slice that is already running is kept. A refused reservation means that someone else
+holds the testbed: ``TestbedBusy`` is raised and the status file tells the CI to postpone the test, not to report a
+failure. A reservation cannot be released: the ones made before a refusal stay until they expire.
+
+The R2Lab lease is not taken with IFRAN (``reserve_rus``): its role then powers the whole testbed off, which takes
+minutes. ``provision_testbed`` does this power-off while the nodes are provisioned, then provisions the RUs and UEs.
 
 ``release`` powers off the RUs and UEs, frees the POS servers and destroys the VMs. The notebook runs it last, and
 the CI runs it again from the models the notebook saved (``python -m r2lab_experiments.ci release <directory>``),
@@ -15,7 +18,10 @@ since papermill stops at the first failing cell.
 import asyncio
 import json
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +30,8 @@ STATUS_FILE = "ci-status.json"
 # Models saved after provisioning, read by ``release`` in the CI
 METAMODEL_FILE = "ci_metamodel.yaml"
 DEPLOYMENT_MODEL_FILE = "ci_deployment_model.yaml"
+# R2Lab leases start and end on multiples of 10 minutes
+LEASE_STEP = timedelta(minutes=10)
 
 
 class TestbedBusy(Exception):
@@ -33,6 +41,82 @@ class TestbedBusy(Exception):
 def write_status(directory: Path, status: str, **details: Any) -> None:
     """Write the status of the test for the CI."""
     (directory / STATUS_FILE).write_text(json.dumps({"status": status, **details}, indent=2) + "\n")
+
+
+def _request(method: str, url: str, body: Any = None, token: str | None = None, timeout: float = 30) -> Any:
+    """HTTP request with a JSON body; returns the decoded JSON answer (its text if it is not JSON)."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        text = response.read().decode()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return text
+
+
+def _r2lab_params(prov: Any) -> Any:
+    """Parameters of the R2Lab provisioner of the deployment model."""
+    return prov.deployment_model.provisioners["r2lab"].params
+
+
+def _floor(time: datetime) -> datetime:
+    return time - (time - datetime.min.replace(tzinfo=UTC)) % LEASE_STEP
+
+
+def _ceil(time: datetime) -> datetime:
+    floor = _floor(time)
+    return floor if floor == time else floor + LEASE_STEP
+
+
+def lease_r2lab(params: Any, now: datetime | None = None) -> str:
+    """
+    Lease R2Lab for ``params.reservation_period`` minutes from now to ``params.r2lab_slice``. Returns what was done.
+
+    A running lease of the slice is kept, and extended by a second lease when it ends too early. Raises
+    ``TestbedBusy`` when R2Lab refuses the lease (409: another slice holds R2Lab).
+    """
+    api = str(params.reservation_params.r2lab_api_url).rstrip("/")
+    credentials = {"email": params.reservation_params.email, "password": params.reservation_params.password}
+    token = _request("POST", f"{api}/auth/login", credentials)["access_token"]
+    now = now or datetime.now(UTC)
+    start, end = _floor(now), _ceil(now + timedelta(minutes=params.reservation_period))
+    for lease in _request("GET", f"{api}/leases", token=token):
+        if lease["slice_name"] != params.r2lab_slice:
+            continue
+        t_from, t_until = datetime.fromisoformat(lease["t_from"]), datetime.fromisoformat(lease["t_until"])
+        if t_from <= now < t_until:
+            if t_until >= end:
+                return f"lease {lease['id']} of {params.r2lab_slice} kept (until {t_until:%H:%M} UTC)"
+            start = t_until
+    body = {
+        "resource_id": 1,  # R2Lab
+        "slice_name": params.r2lab_slice,
+        "t_from": start.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "t_until": end.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    try:
+        lease = _request("POST", f"{api}/leases", body, token=token)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            raise TestbedBusy(f"R2Lab not reserved: {exc.read().decode(errors='replace')}") from exc
+        raise
+    lease_id = lease.get("id") if isinstance(lease, dict) else None
+    return f"lease {lease_id} of {params.r2lab_slice} from {start:%H:%M} to {end:%H:%M} UTC"
+
+
+def power_off_r2lab(params: Any) -> None:
+    """Power the whole of R2Lab off with the radio API (what the reserve role of IFRAN does after the lease)."""
+    base_url = str(params.base_url).rstrip("/")
+    token = params.token
+    if not token:
+        token_params = params.token_params
+        token = _request("POST", f"{base_url}/token/{token_params.infra}", token_params.input_body)["access_token"]
+    # takes minutes: same timeout as IFRAN
+    _request("POST", f"{base_url}/power/r2lab-all/power_off", token=token, timeout=300)
 
 
 async def reserve_testbed(
@@ -48,10 +132,7 @@ async def reserve_testbed(
     """
     prov = build_prov(candidates[0])
     # one lease for R2Lab (all its RUs, and the UEs with them), then one calendar event for the fixed servers
-    try:
-        await prov.reserve_rus(force=True, retries=1, quiet=True)
-    except RuntimeError as exc:
-        raise TestbedBusy(f"R2Lab not reserved: {exc}") from exc
+    print(await asyncio.to_thread(lease_r2lab, _r2lab_params(prov)))
     try:
         await prov.reserve_nodes(nodes=nodes, force=True, retries=1, quiet=True)
     except RuntimeError as exc:
@@ -66,6 +147,25 @@ async def reserve_testbed(
             continue
         return prov, candidate
     raise TestbedBusy(f"no free server among {candidates}: {refused}")
+
+
+async def provision_testbed(prov: Any) -> None:
+    """
+    Provision the nodes while R2Lab is powered off, then the RUs and UEs.
+
+    The RUs and UEs wait for the power-off, which would turn them off again. Both first steps are awaited to the end,
+    even when one fails, so that the saved models are complete.
+    """
+    results = await asyncio.gather(
+        asyncio.to_thread(power_off_r2lab, _r2lab_params(prov)),
+        prov.provision_nodes(),
+        return_exceptions=True,
+    )
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    model = prov.deployment_model
+    await prov.provision(resources=[*model.rus, *model.ues])
 
 
 async def release(prov: Any, vm_nodes: list[str]) -> dict[str, Exception]:
