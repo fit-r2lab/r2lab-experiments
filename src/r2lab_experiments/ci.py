@@ -1,11 +1,12 @@
 """
 Test of a duranta-images build on the testbed, run by the CI of duranta-images (notebooks/ci-oai).
 
-``reserve_testbed`` reserves R2Lab with its API, then the POS servers of the test with IFRAN (``reserve_nodes`` with
-``force=True``: the deployment model keeps ``attempt_reservation: false``, so that ``provision`` does not reserve a
-second time). A lease of the slice that is already running is kept. A refused reservation means that someone else
-holds the testbed: ``TestbedBusy`` is raised and the status file tells the CI to postpone the test, not to report a
-failure. A reservation cannot be released: the ones made before a refusal stay until they expire.
+``reserve_testbed`` reserves R2Lab with its API and the POS servers of the test with the ``slices pos`` CLI (the
+deployment model keeps ``attempt_reservation: false``, so that ``provision`` does not reserve a second time). It first
+reads the R2Lab leases and the POS calendar, and reserves nothing when a resource is taken by someone else:
+``TestbedBusy`` is raised and the status file tells the CI to postpone the test, not to report a failure. A running
+reservation of ours is kept, or extended when it ends too early. The POS servers are reserved before R2Lab, since
+their calendar entries can be deleted: when R2Lab is then refused (taken in between), they are deleted.
 
 The R2Lab lease is not taken with IFRAN (``reserve_rus``): its role then powers the whole testbed off, which takes
 minutes. ``provision_testbed`` does this power-off while the nodes are provisioned, then provisions the RUs and UEs.
@@ -17,6 +18,8 @@ since papermill stops at the first failing cell.
 
 import asyncio
 import json
+import math
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -24,14 +27,17 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 # Written by the notebook, read by the CI: "busy" (test postponed), "reserved", "passed"
 STATUS_FILE = "ci-status.json"
 # Models saved after provisioning, read by ``release`` in the CI
 METAMODEL_FILE = "ci_metamodel.yaml"
 DEPLOYMENT_MODEL_FILE = "ci_deployment_model.yaml"
-# R2Lab leases start and end on multiples of 10 minutes
+# R2Lab leases and POS calendar entries start and end on multiples of 10 minutes
 LEASE_STEP = timedelta(minutes=10)
+# Dates of the POS calendar (local time of the testbed, the timezone of the POS provisioner)
+POS_DATE = "%Y-%m-%d %H:%M:%S"
 
 
 class TestbedBusy(Exception):
@@ -64,7 +70,7 @@ def _r2lab_params(prov: Any) -> Any:
 
 
 def _floor(time: datetime) -> datetime:
-    return time - (time - datetime.min.replace(tzinfo=UTC)) % LEASE_STEP
+    return time - (time - time.replace(hour=0, minute=0, second=0, microsecond=0)) % LEASE_STEP
 
 
 def _ceil(time: datetime) -> datetime:
@@ -72,32 +78,44 @@ def _ceil(time: datetime) -> datetime:
     return floor if floor == time else floor + LEASE_STEP
 
 
-def lease_r2lab(params: Any, now: datetime | None = None) -> str:
-    """
-    Lease R2Lab for ``params.reservation_period`` minutes from now to ``params.r2lab_slice``. Returns what was done.
-
-    A running lease of the slice is kept, and extended by a second lease when it ends too early. Raises
-    ``TestbedBusy`` when R2Lab refuses the lease (409: another slice holds R2Lab).
-    """
+def _r2lab_login(params: Any) -> tuple[str, str]:
+    """URL of the R2Lab API and a token of its account."""
     api = str(params.reservation_params.r2lab_api_url).rstrip("/")
     credentials = {"email": params.reservation_params.email, "password": params.reservation_params.password}
-    token = _request("POST", f"{api}/auth/login", credentials)["access_token"]
-    now = now or datetime.now(UTC)
+    return api, _request("POST", f"{api}/auth/login", credentials)["access_token"]
+
+
+def r2lab_lease_body(leases: list[dict], params: Any, now: datetime) -> dict | None:
+    """
+    Body of the lease to create for ``params.reservation_period`` minutes from now, None when a lease of ours covers them.
+
+    A running lease of ``params.r2lab_slice`` that ends too early is extended by the new lease. Raises ``TestbedBusy``
+    when a lease of another slice overlaps the period.
+    """
     start, end = _floor(now), _ceil(now + timedelta(minutes=params.reservation_period))
-    for lease in _request("GET", f"{api}/leases", token=token):
-        if lease["slice_name"] != params.r2lab_slice:
-            continue
+    for lease in leases:
+        if lease["slice_name"] == params.r2lab_slice:
+            t_from, t_until = datetime.fromisoformat(lease["t_from"]), datetime.fromisoformat(lease["t_until"])
+            if t_from <= now < t_until:
+                start = t_until
+    for lease in leases:
         t_from, t_until = datetime.fromisoformat(lease["t_from"]), datetime.fromisoformat(lease["t_until"])
-        if t_from <= now < t_until:
-            if t_until >= end:
-                return f"lease {lease['id']} of {params.r2lab_slice} kept (until {t_until:%H:%M} UTC)"
-            start = t_until
-    body = {
+        if lease["slice_name"] != params.r2lab_slice and t_from < end and t_until > _floor(now):
+            raise TestbedBusy(
+                f"R2Lab leased to {lease['slice_name']} from {t_from:%H:%M} to {t_until:%H:%M} UTC (lease {lease['id']})"
+            )
+    if start >= end:
+        return None
+    return {
         "resource_id": 1,  # R2Lab
         "slice_name": params.r2lab_slice,
         "t_from": start.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "t_until": end.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+
+
+def create_r2lab_lease(api: str, token: str, body: dict) -> str:
+    """Create the lease; ``TestbedBusy`` when R2Lab refuses it (409: taken in between). Returns what was done."""
     try:
         lease = _request("POST", f"{api}/leases", body, token=token)
     except urllib.error.HTTPError as exc:
@@ -105,7 +123,61 @@ def lease_r2lab(params: Any, now: datetime | None = None) -> str:
             raise TestbedBusy(f"R2Lab not reserved: {exc.read().decode(errors='replace')}") from exc
         raise
     lease_id = lease.get("id") if isinstance(lease, dict) else None
-    return f"lease {lease_id} of {params.r2lab_slice} from {start:%H:%M} to {end:%H:%M} UTC"
+    return f"R2Lab: lease {lease_id} of {body['slice_name']} from {body['t_from']} to {body['t_until']}"
+
+
+def _slices_pos(*args: str) -> str:
+    """Output of a ``slices pos`` command."""
+    return subprocess.run(["slices", "pos", *args], check=True, capture_output=True, text=True).stdout
+
+
+def pos_calendar(testbed: str) -> list[dict]:
+    """Entries of the POS calendar of ``testbed``: id, nodes, owner, start_date, end_date."""
+    _slices_pos("testbed", "use", testbed)
+    output = _slices_pos("calendar", "list", "--json")
+    # the CLI may print other lines (notices) before the JSON list
+    return json.loads(output[output.index("[") :])
+
+
+def pos_start(entries: list[dict], node: str, owner: str, start: datetime, end: datetime) -> datetime | None:
+    """
+    Start of the calendar entry to create for ``node`` from ``start`` to ``end``, None when one of ours covers them.
+
+    A running entry of ``owner`` that ends too early is extended by the new entry. Raises ``TestbedBusy`` when another
+    entry overlaps the period.
+    """
+    periods = [
+        (entry, datetime.strptime(entry["start_date"], POS_DATE), datetime.strptime(entry["end_date"], POS_DATE))
+        for entry in entries
+        if node in entry["nodes"]
+    ]
+    for entry, entry_start, entry_end in periods:
+        if entry["owner"] == owner and entry_start <= start < entry_end:
+            start = entry_end
+    for entry, entry_start, entry_end in periods:
+        if entry_start < end and entry_end > start:
+            raise TestbedBusy(
+                f"{node} reserved by {entry['owner']} from {entry_start:%H:%M} to {entry_end:%H:%M} (entry {entry['id']})"
+            )
+    return start if start < end else None
+
+
+def create_pos_entry(nodes: list[str], start: datetime, end: datetime) -> int:
+    """Create a calendar entry for ``nodes``; ``TestbedBusy`` when POS refuses it (taken in between). Returns its id."""
+    minutes = math.ceil((end - start).total_seconds() / 60)
+    try:
+        output = _slices_pos(
+            "calendar", "create", "--duration", str(minutes), "--start", f"{start:%Y-%m-%d_%H:%M}", *nodes
+        )
+    except subprocess.CalledProcessError as exc:
+        raise TestbedBusy(f"{', '.join(nodes)} not reserved: {exc.stderr or exc.stdout}") from exc
+    # the id is the last line printed
+    return int(output.split()[-1])
+
+
+def delete_pos_entry(nodes: list[str], entry_id: int) -> None:
+    """Delete a calendar entry."""
+    _slices_pos("calendar", "delete", *nodes, "--id", str(entry_id))
 
 
 def power_off_r2lab(params: Any) -> None:
@@ -123,30 +195,56 @@ async def reserve_testbed(
     build_prov: Callable[[str], Any],
     candidates: list[str],
     nodes: list[str],
+    pos_owner: str,
+    now: datetime | None = None,
 ) -> tuple[Any, str]:
     """
-    Reserve R2Lab, the POS servers ``nodes``, then the first free server of ``candidates``.
+    Reserve R2Lab, the POS servers ``nodes`` and the first free server of ``candidates``, or nothing.
 
-    ``build_prov(candidate)`` returns the ProvisioningManagement of the deployment model with this candidate. Returns
-    it with the candidate reserved. Raises ``TestbedBusy`` when R2Lab, ``nodes`` or every candidate is reserved.
+    ``build_prov(candidate)`` returns the ProvisioningManagement of the deployment model with this candidate; the
+    period and the accounts are those of its provisioners (``pos_owner``: SLICES account of our POS calendar entries).
+    Returns it with the candidate reserved. Raises ``TestbedBusy`` when R2Lab, ``nodes`` or every candidate is taken.
     """
-    prov = build_prov(candidates[0])
-    # one lease for R2Lab (all its RUs, and the UEs with them), then one calendar event for the fixed servers
-    print(await asyncio.to_thread(lease_r2lab, _r2lab_params(prov)))
-    try:
-        await prov.reserve_nodes(nodes=nodes, force=True, retries=1, quiet=True)
-    except RuntimeError as exc:
-        raise TestbedBusy(f"{', '.join(nodes)} not reserved: {exc}") from exc
+    now = now or datetime.now(UTC)
+    r2lab = _r2lab_params(build_prov(candidates[0]))
+    pos = build_prov(candidates[0]).deployment_model.provisioners["pos"].params
+    # check everything before reserving anything
+    api, token = await asyncio.to_thread(_r2lab_login, r2lab)
+    leases = await asyncio.to_thread(_request, "GET", f"{api}/leases", None, token)
+    lease = r2lab_lease_body(leases, r2lab, now)
+    entries = await asyncio.to_thread(pos_calendar, pos.testbed)
+    local_now = now.astimezone(ZoneInfo(pos.timezone)).replace(tzinfo=None)
+    start, end = _floor(local_now), _ceil(local_now + timedelta(minutes=pos.reservation_period))
+    starts = {node: pos_start(entries, node, pos_owner, start, end) for node in nodes}
     refused = {}
     for candidate in candidates:
-        prov = build_prov(candidate)
         try:
-            await prov.reserve_nodes(nodes=[candidate], force=True, retries=1, quiet=True)
-        except RuntimeError as exc:
+            starts[candidate] = pos_start(entries, candidate, pos_owner, start, end)
+        except TestbedBusy as exc:
             refused[candidate] = str(exc)
             continue
-        return prov, candidate
-    raise TestbedBusy(f"no free server among {candidates}: {refused}")
+        break
+    else:
+        raise TestbedBusy(f"no free server among {candidates}: {refused}")
+    # POS first (one entry per start date), R2Lab last: the POS entries are deleted when R2Lab is refused
+    created = []
+    try:
+        for entry_start in sorted({value for value in starts.values() if value is not None}):
+            entry_nodes = [node for node, value in starts.items() if value == entry_start]
+            created.append((entry_nodes, await asyncio.to_thread(create_pos_entry, entry_nodes, entry_start, end)))
+            print(f"POS: entry {created[-1][1]} for {', '.join(entry_nodes)} from {entry_start:%H:%M} to {end:%H:%M}")
+        if lease is None:
+            print(f"R2Lab: running lease of {r2lab.r2lab_slice} kept")
+        else:
+            print(await asyncio.to_thread(create_r2lab_lease, api, token, lease))
+    except BaseException:
+        for entry_nodes, entry_id in created:
+            try:
+                await asyncio.to_thread(delete_pos_entry, entry_nodes, entry_id)
+            except Exception as exc:  # noqa: BLE001 - delete the others, then raise the first error
+                print(f"POS: entry {entry_id} of {', '.join(entry_nodes)} not deleted: {exc}")
+        raise
+    return build_prov(candidate), candidate
 
 
 async def provision_testbed(prov: Any) -> None:
