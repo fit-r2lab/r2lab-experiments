@@ -1,0 +1,66 @@
+# Profile of an Open5GS core and an OAI gNB (RF simulator). The notebook derives the profile of its choices from it
+# (r2lab_experiments.emulation.monitoring_profile): no metrics port on the core targets of OAI and free5gc, nor on
+# the gNB of OCUDU and UERANSIM; no RAN KPIs nor CSI with UERANSIM; no CSI when CSI is False.
+# Monitoring and the iperf server run on the VM node4.
+namespace: monitoring
+kubeconfig: /etc/kubernetes/admin.conf
+node_name: node4
+metrics:
+  ran:
+    ran_kpis: {ocudu_port: 8001}
+    csi:
+      components: [gnb]
+      srs_period_ms: 40
+      granularity: rb
+      subcarrier_sampling: 1
+      antennas: all
+      ports: all
+      output_dir: null  # /data/csi (OAI), /mnt/csi (OCUDU)
+    split_signaling: false
+    logs: true
+  core:
+    ngap: false
+    pfcp: false
+    throughput: {on_demand: false}
+    upf_transit: false
+    ue_mapper_coverage: false
+    logs: true
+  e2e:
+    rtt: {on_demand: false, at: [gnb, upf], packet_pairing: true, imsis: [], slices: []}
+    n3_one_way: false
+    user_plane_paths: false
+  host:
+    node_metrics: false
+    logs: true
+    scheduler_wait: false
+    kernel_drops: false
+    attributed_drops: false
+    network_queues: false
+    socket_counters: false
+    tcp_flows: false
+    measurement_quality: false
+targets:
+- category: core
+  component: amf
+  role: amf
+  container: amf
+  interface: eth0
+  metrics_port: 9090
+- category: core
+  component: smf
+  role: smf
+  container: smf
+  interface: eth0
+  metrics_port: 9090
+- category: core
+  component: upf
+  role: upf
+  container: upf
+  interface: eth0
+  metrics_port: 9090
+- category: ran
+  component: gnb
+  role: gnb
+  container: gnb
+  interface: eth0
+  metrics_port: 9090
