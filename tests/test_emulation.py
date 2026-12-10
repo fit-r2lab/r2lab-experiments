@@ -134,3 +134,48 @@ def test_churn_cycle():
     assert [call[0] for call in ue.calls] == ["remove", "deploy", "run"]
     assert result["error"] is None and result["attach_s"] >= result["deploy_s"] >= 0
     assert asyncio.run(emulation.churn_cycle(FakeUE(fail={"run"}), ["ue1"], "uesimtun0", 60))["error"]
+
+
+def test_rfsim_channel():
+    config = emulation.rfsim_channel(3)
+    assert config["rfsimulator"]["options"] == ["chanmod"]
+    assert config["rfsimulator"]["serveraddr"] == "server"
+    models = config["channelmod"]["modellist_rfsimu_1"]
+    assert config["channelmod"]["modellist"] == "modellist_rfsimu_1"
+    assert [model["model_name"] for model in models] == [
+        "rfsimu_channel_ue0",
+        "rfsimu_channel_ue1",
+        "rfsimu_channel_ue2",
+    ]
+    assert {(model["type"], model["ploss_dB"], model["noise_power_dB"]) for model in models} == {("AWGN", 0.0, -30.0)}
+    # doubles of OAI: written as floats (libconfig does not convert an integer to a double)
+    assert all(isinstance(model[key], float) for model in models for key in ("ploss_dB", "noise_power_dB", "ds_tdl"))
+    assert (
+        emulation.rfsim_channel(1, ploss_db=10, noise_power_db=-20)["channelmod"]["modellist_rfsimu_1"][0][
+            "noise_power_dB"
+        ]
+        == -20
+    )
+
+
+def test_check_choices_channel():
+    with pytest.raises(ValueError, match="CHANNEL"):
+        emulation.check_choices("oai", "oai", 3, "iperf", True, "rayleigh")
+
+
+def test_ue_rfsim_channel():
+    from ifran.utils.utils import serialize_libconfig
+
+    config = emulation.ue_rfsim_channel(noise_power_db=-20)
+    assert config["useAdditionalOptions"] == "-E --rfsim --rfsimulator.[0].options chanmod"
+    (model,) = config["channelmod"]["modellist_rfsimu_1"]
+    assert (model["model_name"], model["noise_power_dB"]) == ("rfsimu_channel_enB0", -20.0)
+    # libconfig block of the UE configuration, as IFRAN writes it
+    text = serialize_libconfig(config["channelmod"])
+    assert 'model_name = "rfsimu_channel_enB0"' in text and "noise_power_dB = -20.0" in text
+    assert text.startswith('{ max_chan = 10; modellist = "modellist_rfsimu_1"; modellist_rfsimu_1 = ( {')
+
+
+def test_check_choices_links():
+    with pytest.raises(ValueError, match="CHANNEL_LINKS"):
+        emulation.check_choices("oai", "oai", 3, "iperf", True, "awgn", "sidelink")

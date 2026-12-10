@@ -23,14 +23,23 @@ UE_INTERFACES = {"oai": "oaitun_ue1", "ocudu": "tun_srsue", "ueransim": "uesimtu
 CORES_WITH_METRICS = ("open5gs",)
 # ping sizes of 5g_ansible (roles/scenarios/ping/clients): 64 bytes and 1000 bytes (992 bytes of data)
 PING_SIZES = (56, 992)
+# Channel of the OAI RF simulator: AWGN with the parameters of oai5g-rru (rru/gnb-config-rfsim.yaml), which
+# 5g_ansible deploys, or ideal (no channel model)
+CHANNELS = ("awgn", "ideal")
+# Links of the AWGN channel: uplink (the gNB applies it, as in oai5g-rru), downlink (the UEs apply it) or both
+CHANNEL_LINKS = ("uplink", "downlink", "both")
+RFSIM_PLOSS_DB = 0
+RFSIM_NOISE_POWER_DB = -30
 
 
-def check_choices(core: str, ran: str, nb_ues: int, scenario: str, csi: bool) -> bool:
+def check_choices(
+    core: str, ran: str, nb_ues: int, scenario: str, csi: bool, channel: str = "awgn", links: str = "uplink"
+) -> bool:
     """
     Check the choices of the notebook; returns whether CSI is logged.
 
     OCUDU over ZeroMQ links its gNB to one srsUE only (several need a GNU Radio broker). UERANSIM has no physical
-    layer: no RAN KPIs nor CSI, the churn scenario is for it only.
+    layer: no RAN KPIs nor CSI, the churn scenario is for it only. The channel is that of the OAI RF simulator.
     """
     if core not in CORES:
         raise ValueError(f"CORE must be one of {CORES}, not {core!r}")
@@ -46,6 +55,10 @@ def check_choices(core: str, ran: str, nb_ues: int, scenario: str, csi: bool) ->
         raise ValueError("The churn scenario is for UERANSIM only")
     if scenario == "iperf_simultaneous" and nb_ues < 2:
         raise ValueError("iperf_simultaneous needs NB_UES >= 2")
+    if channel not in CHANNELS:
+        raise ValueError(f"CHANNEL must be one of {CHANNELS}, not {channel!r}")
+    if links not in CHANNEL_LINKS:
+        raise ValueError(f"CHANNEL_LINKS must be one of {CHANNEL_LINKS}, not {links!r}")
     return csi and ran != "ueransim"
 
 
@@ -57,6 +70,53 @@ def ue_names(nb_ues: int) -> list[str]:
 def supi(index: int) -> str:
     """SUPI (IMSI) of UE ``index`` (1, 2, ...): 001010000000101, 001010000000102, ... (PLMN 00101)."""
     return f"00101{100 + index:010d}"
+
+
+def _awgn_model(name: str, ploss_db: float, noise_power_db: float) -> dict[str, Any]:
+    """AWGN model of the OAI channel simulator; ploss, noise, forget factor and delay spread are doubles."""
+    return {
+        "model_name": name,
+        "type": "AWGN",
+        "ploss_dB": float(ploss_db),
+        "noise_power_dB": float(noise_power_db),
+        "forgetfact": 0.0,
+        "offset": 0,
+        "ds_tdl": 0.0,
+    }
+
+
+def rfsim_channel(
+    nb_ues: int, ploss_db: float = RFSIM_PLOSS_DB, noise_power_db: float = RFSIM_NOISE_POWER_DB
+) -> dict[str, Any]:
+    """
+    Advanced configuration of an OAI gNB for an AWGN channel on the uplink, as in oai5g-rru.
+
+    The ``chanmod`` option of the gNB (server) applies the model ``rfsimu_channel_ue<n>`` to what it receives from its
+    n-th connected UE (n from 0), hence one model per UE.
+    """
+    models = [_awgn_model(f"rfsimu_channel_ue{index}", ploss_db, noise_power_db) for index in range(nb_ues)]
+    return {
+        "rfsimulator": {"serveraddr": "server", "serverport": 4043, "options": ["chanmod"], "modelname": "AWGN"},
+        "channelmod": {"max_chan": 10, "modellist": "modellist_rfsimu_1", "modellist_rfsimu_1": models},
+    }
+
+
+def ue_rfsim_channel(ploss_db: float = RFSIM_PLOSS_DB, noise_power_db: float = RFSIM_NOISE_POWER_DB) -> dict[str, Any]:
+    """
+    Advanced configuration of an OAI NR UE for an AWGN channel on the downlink.
+
+    The ``chanmod`` option of a UE (client) applies the model ``rfsimu_channel_enB0`` to what it receives from the
+    gNB. The rfsimulator section of the UE configuration of IFRAN has no options: ``chanmod`` is set on the command
+    line, after the default options of IFRAN for the RF simulator (``-E --rfsim``), which this value replaces.
+    """
+    return {
+        "useAdditionalOptions": "-E --rfsim --rfsimulator.[0].options chanmod",
+        "channelmod": {
+            "max_chan": 10,
+            "modellist": "modellist_rfsimu_1",
+            "modellist_rfsimu_1": [_awgn_model("rfsimu_channel_enB0", ploss_db, noise_power_db)],
+        },
+    }
 
 
 def monitoring_profile(base: dict, core: str, ran: str, csi: bool) -> dict:
