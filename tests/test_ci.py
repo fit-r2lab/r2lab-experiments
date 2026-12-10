@@ -108,7 +108,7 @@ def test_pos_start():
 POS = SimpleNamespace(testbed="sophia", timezone="Europe/Paris", reservation_period=60)
 
 
-def reserve(monkeypatch, entries=(), leases=(), refuse=(), calls=None):
+def reserve(monkeypatch, entries=(), leases=(), refuse=(), calls=None, directory=None):
     """Run reserve_testbed at NOW (11:27 in Paris: window 11:20-12:30) against fake APIs; returns the result and actions."""
     calls = [] if calls is None else calls
     prov = SimpleNamespace(deployment_model=SimpleNamespace(provisioners={"pos": SimpleNamespace(params=POS)}))
@@ -127,7 +127,7 @@ def reserve(monkeypatch, entries=(), leases=(), refuse=(), calls=None):
         calls.append(("r2lab", body["t_from"]))
         if "r2lab" in refuse:
             raise ci.TestbedBusy("R2Lab not reserved: 409")
-        return "leased"
+        return 14400
 
     monkeypatch.setattr(ci, "create_pos_entry", create_pos_entry)
     monkeypatch.setattr(ci, "create_r2lab_lease", create_r2lab_lease)
@@ -138,6 +138,7 @@ def reserve(monkeypatch, entries=(), leases=(), refuse=(), calls=None):
             ["sopnode-f1", "sopnode-f2"],
             ["sopnode-f3", "sopnode-f4"],
             "turletti",
+            directory=directory,
             now=NOW,
         )
     )
@@ -277,3 +278,41 @@ def test_release_saved_without_models_releases_nothing(tmp_path):
 def test_release_saved_without_models(tmp_path, capsys):
     assert ci._release_saved(tmp_path) == 0
     assert "nothing was provisioned" in capsys.readouterr().out
+
+
+def test_reserve_testbed_records_its_reservations(monkeypatch, tmp_path):
+    reserve(monkeypatch, directory=tmp_path)
+    assert json.loads((tmp_path / ci.RESERVATIONS_FILE).read_text()) == {
+        "pos_testbed": "sophia",
+        "pos_entries": [{"nodes": ["sopnode-f3", "sopnode-f4", "sopnode-f1"], "id": 1}],
+        "r2lab_lease": 14400,
+    }
+
+
+def test_release_reservations(monkeypatch, tmp_path):
+    record = {
+        "pos_testbed": "sophia",
+        "pos_entries": [{"nodes": ["sopnode-f3"], "id": 7}, {"nodes": ["sopnode-f1"], "id": 8}],
+        "r2lab_lease": 14400,
+    }
+    (tmp_path / ci.RESERVATIONS_FILE).write_text(json.dumps(record))
+    calls = []
+
+    def delete_pos_entry(nodes, entry_id):
+        calls.append(("pos", entry_id))
+        if entry_id == 8:
+            raise RuntimeError("POS down")
+
+    monkeypatch.setattr(ci, "_slices_pos", lambda *args: calls.append(args))
+    monkeypatch.setattr(ci, "delete_pos_entry", delete_pos_entry)
+    monkeypatch.setattr(ci, "delete_r2lab_lease", lambda params, lease_id: calls.append(("r2lab", lease_id)))
+    failed = asyncio.run(ci.release_reservations(tmp_path, R2LAB))
+    assert set(failed) == {"POS entry 8"}
+    assert ("pos", 7) in calls and ("r2lab", 14400) in calls
+    # what was not deleted stays for a next try
+    assert json.loads((tmp_path / ci.RESERVATIONS_FILE).read_text())["pos_entries"] == [
+        {"nodes": ["sopnode-f1"], "id": 8}
+    ]
+    monkeypatch.setattr(ci, "delete_pos_entry", lambda nodes, entry_id: None)
+    assert asyncio.run(ci.release_reservations(tmp_path, R2LAB)) == {}
+    assert not (tmp_path / ci.RESERVATIONS_FILE).exists()

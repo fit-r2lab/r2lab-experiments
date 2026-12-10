@@ -11,9 +11,11 @@ their calendar entries can be deleted: when R2Lab is then refused (taken in betw
 The R2Lab lease is not taken with IFRAN (``reserve_rus``): its role then powers the whole testbed off, which takes
 minutes. ``provision_testbed`` does this power-off while the nodes are provisioned, then provisions the RUs and UEs.
 
-``release`` powers off the RUs and UEs, frees the POS servers and destroys the VMs. The notebook runs it last, and
-the CI runs it again from the models the notebook saved (``python -m r2lab_experiments.ci release <directory>``),
-since papermill stops at the first failing cell.
+``release`` powers off the RUs and UEs, frees the POS servers and destroys the VMs. ``release_saved`` does it from
+the models the notebook saved, then deletes the reservations made by ``reserve_testbed`` (POS calendar entries and
+R2Lab lease, recorded in the reservations file; a running reservation of ours that was kept is left). The notebook
+runs it last, and the CI runs it again (``python -m r2lab_experiments.ci release <directory>``), since papermill stops
+at the first failing cell.
 """
 
 import asyncio
@@ -34,6 +36,8 @@ STATUS_FILE = "ci-status.json"
 # Models saved after provisioning, read by ``release`` in the CI
 METAMODEL_FILE = "ci_metamodel.yaml"
 DEPLOYMENT_MODEL_FILE = "ci_deployment_model.yaml"
+# Reservations made by reserve_testbed (POS calendar entries, R2Lab lease), deleted by release_saved
+RESERVATIONS_FILE = "ci-reservations.json"
 # R2Lab leases and POS calendar entries start and end on multiples of 10 minutes
 LEASE_STEP = timedelta(minutes=10)
 # Dates of the POS calendar (local time of the testbed, the timezone of the POS provisioner)
@@ -114,16 +118,21 @@ def r2lab_lease_body(leases: list[dict], params: Any, now: datetime) -> dict | N
     }
 
 
-def create_r2lab_lease(api: str, token: str, body: dict) -> str:
-    """Create the lease; ``TestbedBusy`` when R2Lab refuses it (409: taken in between). Returns what was done."""
+def create_r2lab_lease(api: str, token: str, body: dict) -> int | None:
+    """Create the lease; ``TestbedBusy`` when R2Lab refuses it (409: taken in between). Returns its id."""
     try:
         lease = _request("POST", f"{api}/leases", body, token=token)
     except urllib.error.HTTPError as exc:
         if exc.code == 409:
             raise TestbedBusy(f"R2Lab not reserved: {exc.read().decode(errors='replace')}") from exc
         raise
-    lease_id = lease.get("id") if isinstance(lease, dict) else None
-    return f"R2Lab: lease {lease_id} of {body['slice_name']} from {body['t_from']} to {body['t_until']}"
+    return lease.get("id") if isinstance(lease, dict) else None
+
+
+def delete_r2lab_lease(params: Any, lease_id: int) -> None:
+    """Delete a lease of R2Lab."""
+    api, token = _r2lab_login(params)
+    _request("DELETE", f"{api}/leases/{lease_id}", token=token)
 
 
 def _slices_pos(*args: str) -> str:
@@ -196,6 +205,7 @@ async def reserve_testbed(
     candidates: list[str],
     nodes: list[str],
     pos_owner: str,
+    directory: Path | None = None,
     now: datetime | None = None,
 ) -> tuple[Any, str]:
     """
@@ -204,6 +214,7 @@ async def reserve_testbed(
     ``build_prov(candidate)`` returns the ProvisioningManagement of the deployment model with this candidate; the
     period and the accounts are those of its provisioners (``pos_owner``: SLICES account of our POS calendar entries).
     Returns it with the candidate reserved. Raises ``TestbedBusy`` when R2Lab, ``nodes`` or every candidate is taken.
+    The reservations made are recorded in ``directory`` (``RESERVATIONS_FILE``) for ``release_saved``.
     """
     now = now or datetime.now(UTC)
     r2lab = _r2lab_params(build_prov(candidates[0]))
@@ -233,10 +244,12 @@ async def reserve_testbed(
             entry_nodes = [node for node, value in starts.items() if value == entry_start]
             created.append((entry_nodes, await asyncio.to_thread(create_pos_entry, entry_nodes, entry_start, end)))
             print(f"POS: entry {created[-1][1]} for {', '.join(entry_nodes)} from {entry_start:%H:%M} to {end:%H:%M}")
+        lease_id = None
         if lease is None:
             print(f"R2Lab: running lease of {r2lab.r2lab_slice} kept")
         else:
-            print(await asyncio.to_thread(create_r2lab_lease, api, token, lease))
+            lease_id = await asyncio.to_thread(create_r2lab_lease, api, token, lease)
+            print(f"R2Lab: lease {lease_id} of {r2lab.r2lab_slice} from {lease['t_from']} to {lease['t_until']}")
     except BaseException:
         for entry_nodes, entry_id in created:
             try:
@@ -244,6 +257,13 @@ async def reserve_testbed(
             except Exception as exc:  # noqa: BLE001 - delete the others, then raise the first error
                 print(f"POS: entry {entry_id} of {', '.join(entry_nodes)} not deleted: {exc}")
         raise
+    if directory is not None:
+        record = {
+            "pos_testbed": pos.testbed,
+            "pos_entries": [{"nodes": entry_nodes, "id": entry_id} for entry_nodes, entry_id in created],
+            "r2lab_lease": lease_id,
+        }
+        (directory / RESERVATIONS_FILE).write_text(json.dumps(record, indent=2) + "\n")
     return build_prov(candidate), candidate
 
 
@@ -310,7 +330,43 @@ async def release_saved(directory: Path) -> dict[str, Exception] | None:
         deployment_model=DeploymentModel.from_yaml(model_file.read_text()),
     )
     vm_nodes = [name for name, node in prov.deployment_model.nodes.items() if node.provisioner == "bi"]
-    return await release(prov, vm_nodes)
+    failed = await release(prov, vm_nodes)
+    return failed | await release_reservations(directory, _r2lab_params(prov))
+
+
+async def release_reservations(directory: Path, r2lab: Any) -> dict[str, Exception]:
+    """
+    Delete the reservations recorded in ``directory`` by ``reserve_testbed``, last: the nodes are freed first.
+
+    Returns what failed; the reservations not deleted stay in the file, for a next try.
+    """
+    path = directory / RESERVATIONS_FILE
+    if not path.is_file():
+        return {}
+    record = json.loads(path.read_text())
+    failed: dict[str, Exception] = {}
+    entries = []
+    for entry in record["pos_entries"]:
+        try:
+            await asyncio.to_thread(_slices_pos, "testbed", "use", record["pos_testbed"])
+            await asyncio.to_thread(delete_pos_entry, entry["nodes"], entry["id"])
+            print(f"POS: entry {entry['id']} of {', '.join(entry['nodes'])} deleted")
+        except Exception as exc:  # noqa: BLE001 - delete the others
+            failed[f"POS entry {entry['id']}"] = exc
+            entries.append(entry)
+    lease_id = record["r2lab_lease"]
+    if lease_id is not None:
+        try:
+            await asyncio.to_thread(delete_r2lab_lease, r2lab, lease_id)
+            print(f"R2Lab: lease {lease_id} deleted")
+            lease_id = None
+        except Exception as exc:  # noqa: BLE001 - report it
+            failed[f"R2Lab lease {lease_id}"] = exc
+    if entries or lease_id is not None:
+        path.write_text(json.dumps(record | {"pos_entries": entries, "r2lab_lease": lease_id}, indent=2) + "\n")
+    else:
+        path.unlink()
+    return failed
 
 
 def _release_saved(directory: Path) -> int:
