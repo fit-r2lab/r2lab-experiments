@@ -36,7 +36,8 @@ STATUS_FILE = "ci-status.json"
 # Models saved after provisioning, read by ``release`` in the CI
 METAMODEL_FILE = "ci_metamodel.yaml"
 DEPLOYMENT_MODEL_FILE = "ci_deployment_model.yaml"
-# Reservations made by reserve_testbed (POS calendar entries, R2Lab lease), deleted by release_saved
+# Reservations made by reserve_testbed (POS calendar entries, R2Lab lease), deleted by release_saved, which keeps
+# them there as a trace of the test (when each one was given back)
 RESERVATIONS_FILE = "ci-reservations.json"
 # R2Lab leases and POS calendar entries start and end on multiples of 10 minutes
 LEASE_STEP = timedelta(minutes=10)
@@ -129,10 +130,15 @@ def create_r2lab_lease(api: str, token: str, body: dict) -> int | None:
     return lease.get("id") if isinstance(lease, dict) else None
 
 
-def delete_r2lab_lease(params: Any, lease_id: int) -> None:
-    """Delete a lease of R2Lab."""
+def delete_r2lab_lease(params: Any, lease_id: int) -> str | None:
+    """
+    Delete a lease of R2Lab; returns its end afterwards (``t_until``).
+
+    A running lease is not removed: R2Lab ends it at the start of the current 10-minute step, and keeps it.
+    """
     api, token = _r2lab_login(params)
-    _request("DELETE", f"{api}/leases/{lease_id}", token=token)
+    lease = _request("DELETE", f"{api}/leases/{lease_id}", token=token)
+    return lease.get("t_until") if isinstance(lease, dict) else None
 
 
 def _slices_pos(*args: str) -> str:
@@ -242,8 +248,9 @@ async def reserve_testbed(
     try:
         for entry_start in sorted({value for value in starts.values() if value is not None}):
             entry_nodes = [node for node, value in starts.items() if value == entry_start]
-            created.append((entry_nodes, await asyncio.to_thread(create_pos_entry, entry_nodes, entry_start, end)))
-            print(f"POS: entry {created[-1][1]} for {', '.join(entry_nodes)} from {entry_start:%H:%M} to {end:%H:%M}")
+            entry_id = await asyncio.to_thread(create_pos_entry, entry_nodes, entry_start, end)
+            created.append((entry_nodes, entry_id, entry_start))
+            print(f"POS: entry {entry_id} for {', '.join(entry_nodes)} from {entry_start:%H:%M} to {end:%H:%M}")
         lease_id = None
         if lease is None:
             print(f"R2Lab: running lease of {r2lab.r2lab_slice} kept")
@@ -251,7 +258,7 @@ async def reserve_testbed(
             lease_id = await asyncio.to_thread(create_r2lab_lease, api, token, lease)
             print(f"R2Lab: lease {lease_id} of {r2lab.r2lab_slice} from {lease['t_from']} to {lease['t_until']}")
     except BaseException:
-        for entry_nodes, entry_id in created:
+        for entry_nodes, entry_id, _ in created:
             try:
                 await asyncio.to_thread(delete_pos_entry, entry_nodes, entry_id)
             except Exception as exc:  # noqa: BLE001 - delete the others, then raise the first error
@@ -260,8 +267,20 @@ async def reserve_testbed(
     if directory is not None:
         record = {
             "pos_testbed": pos.testbed,
-            "pos_entries": [{"nodes": entry_nodes, "id": entry_id} for entry_nodes, entry_id in created],
-            "r2lab_lease": lease_id,
+            "pos_timezone": pos.timezone,
+            "pos_entries": [
+                {
+                    "nodes": entry_nodes,
+                    "id": entry_id,
+                    "start": f"{entry_start:{POS_DATE}}",
+                    "end": f"{end:{POS_DATE}}",
+                    "deleted_at": None,
+                }
+                for entry_nodes, entry_id, entry_start in created
+            ],
+            "r2lab_lease": None
+            if lease is None
+            else {"id": lease_id, "t_from": lease["t_from"], "t_until": lease["t_until"], "ended_at": None},
         }
         (directory / RESERVATIONS_FILE).write_text(json.dumps(record, indent=2) + "\n")
     return build_prov(candidate), candidate
@@ -338,34 +357,34 @@ async def release_reservations(directory: Path, r2lab: Any) -> dict[str, Excepti
     """
     Delete the reservations recorded in ``directory`` by ``reserve_testbed``, last: the nodes are freed first.
 
-    Returns what failed; the reservations not deleted stay in the file, for a next try.
+    Returns what failed. The file is kept as a trace: each reservation given back gets the time of its deletion
+    (``deleted_at``, local time of the testbed for POS; ``ended_at`` and its new end ``t_until`` for R2Lab); the others
+    are tried again by a next call.
     """
     path = directory / RESERVATIONS_FILE
     if not path.is_file():
         return {}
     record = json.loads(path.read_text())
     failed: dict[str, Exception] = {}
-    entries = []
     for entry in record["pos_entries"]:
+        if entry["deleted_at"] is not None:
+            continue
         try:
             await asyncio.to_thread(_slices_pos, "testbed", "use", record["pos_testbed"])
             await asyncio.to_thread(delete_pos_entry, entry["nodes"], entry["id"])
+            entry["deleted_at"] = f"{datetime.now(ZoneInfo(record['pos_timezone'])):{POS_DATE}}"
             print(f"POS: entry {entry['id']} of {', '.join(entry['nodes'])} deleted")
         except Exception as exc:  # noqa: BLE001 - delete the others
             failed[f"POS entry {entry['id']}"] = exc
-            entries.append(entry)
-    lease_id = record["r2lab_lease"]
-    if lease_id is not None:
+    lease = record["r2lab_lease"]
+    if lease is not None and lease["ended_at"] is None:
         try:
-            await asyncio.to_thread(delete_r2lab_lease, r2lab, lease_id)
-            print(f"R2Lab: lease {lease_id} deleted")
-            lease_id = None
+            lease["t_until"] = await asyncio.to_thread(delete_r2lab_lease, r2lab, lease["id"]) or lease["t_until"]
+            lease["ended_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(f"R2Lab: lease {lease['id']} ended at {lease['t_until']}")
         except Exception as exc:  # noqa: BLE001 - report it
-            failed[f"R2Lab lease {lease_id}"] = exc
-    if entries or lease_id is not None:
-        path.write_text(json.dumps(record | {"pos_entries": entries, "r2lab_lease": lease_id}, indent=2) + "\n")
-    else:
-        path.unlink()
+            failed[f"R2Lab lease {lease['id']}"] = exc
+    path.write_text(json.dumps(record, indent=2) + "\n")
     return failed
 
 
