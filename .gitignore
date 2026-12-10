@@ -10,6 +10,8 @@ results/
 # CI test (notebooks/ci-oai): status read by the CI of duranta-images, reservations to delete
 ci-status.json
 ci-reservations.json
+# Emulation notebook (notebooks/emulation): monitoring profile of the chosen core and RAN
+monitoring-*-*.yaml
 
 # Documentation build (docs/convert.sh, sphinx-build)
 docs/notebooks/
