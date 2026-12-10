@@ -284,18 +284,37 @@ def test_reserve_testbed_records_its_reservations(monkeypatch, tmp_path):
     reserve(monkeypatch, directory=tmp_path)
     assert json.loads((tmp_path / ci.RESERVATIONS_FILE).read_text()) == {
         "pos_testbed": "sophia",
-        "pos_entries": [{"nodes": ["sopnode-f3", "sopnode-f4", "sopnode-f1"], "id": 1}],
-        "r2lab_lease": 14400,
+        "pos_timezone": "Europe/Paris",
+        "pos_entries": [
+            {
+                "nodes": ["sopnode-f3", "sopnode-f4", "sopnode-f1"],
+                "id": 1,
+                "start": "2026-12-08 11:20:00",
+                "end": "2026-12-08 12:30:00",
+                "deleted_at": None,
+            }
+        ],
+        "r2lab_lease": {
+            "id": 14400,
+            "t_from": "2026-12-08T10:20:00+0000",
+            "t_until": "2026-12-08T11:30:00+0000",
+            "ended_at": None,
+        },
     }
 
 
-def test_release_reservations(monkeypatch, tmp_path):
+def test_release_reservations_keeps_a_trace(monkeypatch, tmp_path):
     record = {
         "pos_testbed": "sophia",
-        "pos_entries": [{"nodes": ["sopnode-f3"], "id": 7}, {"nodes": ["sopnode-f1"], "id": 8}],
-        "r2lab_lease": 14400,
+        "pos_timezone": "Europe/Paris",
+        "pos_entries": [
+            {"nodes": ["sopnode-f3"], "id": 7, "start": "s", "end": "e", "deleted_at": None},
+            {"nodes": ["sopnode-f1"], "id": 8, "start": "s", "end": "e", "deleted_at": None},
+        ],
+        "r2lab_lease": {"id": 14400, "t_from": "f", "t_until": "u", "ended_at": None},
     }
-    (tmp_path / ci.RESERVATIONS_FILE).write_text(json.dumps(record))
+    path = tmp_path / ci.RESERVATIONS_FILE
+    path.write_text(json.dumps(record))
     calls = []
 
     def delete_pos_entry(nodes, entry_id):
@@ -303,16 +322,21 @@ def test_release_reservations(monkeypatch, tmp_path):
         if entry_id == 8:
             raise RuntimeError("POS down")
 
-    monkeypatch.setattr(ci, "_slices_pos", lambda *args: calls.append(args))
+    def delete_r2lab_lease(params, lease_id):
+        calls.append(("r2lab", lease_id))
+        # end of the lease after the deletion, as R2Lab returns it
+        return "new end"
+
+    monkeypatch.setattr(ci, "_slices_pos", lambda *args: None)
     monkeypatch.setattr(ci, "delete_pos_entry", delete_pos_entry)
-    monkeypatch.setattr(ci, "delete_r2lab_lease", lambda params, lease_id: calls.append(("r2lab", lease_id)))
-    failed = asyncio.run(ci.release_reservations(tmp_path, R2LAB))
-    assert set(failed) == {"POS entry 8"}
-    assert ("pos", 7) in calls and ("r2lab", 14400) in calls
-    # what was not deleted stays for a next try
-    assert json.loads((tmp_path / ci.RESERVATIONS_FILE).read_text())["pos_entries"] == [
-        {"nodes": ["sopnode-f1"], "id": 8}
-    ]
-    monkeypatch.setattr(ci, "delete_pos_entry", lambda nodes, entry_id: None)
+    monkeypatch.setattr(ci, "delete_r2lab_lease", delete_r2lab_lease)
+    assert set(asyncio.run(ci.release_reservations(tmp_path, R2LAB))) == {"POS entry 8"}
+    trace = json.loads(path.read_text())
+    assert trace["pos_entries"][0]["deleted_at"] is not None and trace["pos_entries"][1]["deleted_at"] is None
+    assert trace["r2lab_lease"]["t_until"] == "new end" and trace["r2lab_lease"]["ended_at"]
+    # a next call deletes what is left only
+    calls.clear()
+    monkeypatch.setattr(ci, "delete_pos_entry", lambda nodes, entry_id: calls.append(("pos", entry_id)))
     assert asyncio.run(ci.release_reservations(tmp_path, R2LAB)) == {}
-    assert not (tmp_path / ci.RESERVATIONS_FILE).exists()
+    assert calls == [("pos", 8)]
+    assert all(entry["deleted_at"] for entry in json.loads(path.read_text())["pos_entries"])
