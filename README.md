@@ -22,6 +22,7 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ci-oai` | CI test of a duranta-images build: OAI gNB, then OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | AW2S Jaguar, then benetel1, benetel2 | F1, du01 → du02 |
+| `notebooks/emulation` | Emulated on VMs: OAI gNB (RF simulator), OCUDU gNB (ZeroMQ) or UERANSIM; Open5GS, OAI or free5gc core | – (simulated UEs) | – |
 
 Each notebook has its monitoring profile (`monitoring.yaml`), the Prometheus queries of its experiments
 (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
