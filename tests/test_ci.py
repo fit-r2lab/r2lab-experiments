@@ -270,6 +270,10 @@ def test_release_attempts_everything_and_reports_failures():
     assert set(failed) == {"RUs", "node1"}
 
 
+def test_release_saved_without_models_releases_nothing(tmp_path):
+    assert asyncio.run(ci.release_saved(tmp_path)) is None
+
+
 def test_release_saved_without_models(tmp_path, capsys):
     assert ci._release_saved(tmp_path) == 0
     assert "nothing was provisioned" in capsys.readouterr().out
