@@ -291,22 +291,34 @@ async def release(prov: Any, vm_nodes: list[str]) -> dict[str, Exception]:
     return failed
 
 
-def _release_saved(directory: Path) -> int:
-    """Release the resources of the models saved in directory by the notebook (CI cleanup step)."""
+async def release_saved(directory: Path) -> dict[str, Exception] | None:
+    """
+    Release the resources of the models saved in ``directory`` by the notebook; returns what failed (``release``).
+
+    None when no model was saved: nothing was provisioned. Needs no variable of the notebook, so it works after a
+    failure at any cell, in the notebook (cleanup cell) as in the CI.
+    """
     from ifran.deployment import ProvisioningManagement
     from ifran.models.deployment import DeploymentModel
     from metamodel_3gpp.models.metamodel import MetaModel
 
     model_file = directory / DEPLOYMENT_MODEL_FILE
     if not model_file.is_file():
-        print(f"{model_file}: not found, nothing was provisioned")
-        return 0
+        return None
     prov = ProvisioningManagement(
         metamodel=MetaModel.from_yaml((directory / METAMODEL_FILE).read_text()),
         deployment_model=DeploymentModel.from_yaml(model_file.read_text()),
     )
     vm_nodes = [name for name, node in prov.deployment_model.nodes.items() if node.provisioner == "bi"]
-    failed = asyncio.run(release(prov, vm_nodes))
+    return await release(prov, vm_nodes)
+
+
+def _release_saved(directory: Path) -> int:
+    """CI cleanup step: ``release_saved``, exit status 1 when something was not released."""
+    failed = asyncio.run(release_saved(directory))
+    if failed is None:
+        print(f"{directory / DEPLOYMENT_MODEL_FILE}: not found, nothing was provisioned")
+        return 0
     for name, exc in failed.items():
         print(f"{name}: not released: {exc}")
     return 1 if failed else 0
