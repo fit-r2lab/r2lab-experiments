@@ -46,29 +46,28 @@ OAI_FHI72_CSI_REPOSITORIES = {
     "docker.io/r2labuser/oai-gnb-fhi72": "docker.io/r2labuser/oai-gnb-fhi72-csi",
 }
 
-# Duranta tags built by ifran-project/duranta-images (Ubuntu images, GHCR) -> commit of the build: their CSI image is
-# ghcr.io/ifran-project/oai-gnb-fhi72-csi:<tag>-sha-<commit> (see the publication record of the build). The other
+# Duranta tags built by fit-r2lab/duranta-images (Ubuntu images, GHCR) -> commit of the build: their CSI image is
+# ghcr.io/fit-r2lab/oai-gnb-fhi72-csi:<tag>-sha-<commit> (see the publication record of the build). The other
 # tags keep the image of the R2Lab OAI CI (OAI_FHI72_CSI_REPOSITORIES, Rocky 9, up to 2026.w48).
-DURANTA_IMAGES_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72-csi"
+DURANTA_IMAGES_REPOSITORY = "ghcr.io/fit-r2lab/oai-gnb-fhi72-csi"
 DURANTA_IMAGES_BUILDS = {
-    "2026.w48": "26754401f8b340f76112f29cba1a6a348eda6070",
-    "2026.w49": "e86d979b8dfc37e92136fe07454baa4525311944",
+    "2026.w49": "a9499e62f15995c49037236f20cf42673e3a8d82",
 }
 # The same 7.2 build without CSI logger (OAI patches and DPDK of duranta-images): NADOR gives it to the 7.2 radios that
 # do not log CSI (the image without "-csi", same tag), and name_oai_fhi72_csi_images its CSI image to the others.
-DURANTA_IMAGES_FHI72_REPOSITORY = "ghcr.io/ifran-project/oai-gnb-fhi72"
+DURANTA_IMAGES_FHI72_REPOSITORY = "ghcr.io/fit-r2lab/oai-gnb-fhi72"
 # AW2S images of duranta-images: they hold the proprietary AW2S library (libori.so), so they are only in the R2Lab
 # registry, which answers only inside the Inria and private networks (anonymous pulls from the testbed nodes). NADOR
 # gives a component without CSI the image without "-csi", with the same tag.
 DURANTA_IMAGES_AW2S_REPOSITORY = "images.theblueprintfactory.org/r2lab/duranta/oai-gnb-aw2s-csi"
 # OAI gNB (CU-CP) and CU-UP images of duranta-images, without CSI logger: the split RAN of the CI test (ci-oai)
-DURANTA_IMAGES_GNB_REPOSITORY = "ghcr.io/ifran-project/oai-gnb"
-DURANTA_IMAGES_CUUP_REPOSITORY = "ghcr.io/ifran-project/oai-nr-cuup"
+DURANTA_IMAGES_GNB_REPOSITORY = "ghcr.io/fit-r2lab/oai-gnb"
+DURANTA_IMAGES_CUUP_REPOSITORY = "ghcr.io/fit-r2lab/oai-nr-cuup"
 # The OAI images of duranta-images: tagged <Duranta tag>-sha-<commit> (duranta_images_tag)
 DURANTA_IMAGES_REPOSITORIES = (
     DURANTA_IMAGES_GNB_REPOSITORY,
     DURANTA_IMAGES_CUUP_REPOSITORY,
-    "ghcr.io/ifran-project/oai-gnb-csi",
+    "ghcr.io/fit-r2lab/oai-gnb-csi",
     DURANTA_IMAGES_FHI72_REPOSITORY,
     DURANTA_IMAGES_REPOSITORY,
     "images.theblueprintfactory.org/r2lab/duranta/oai-gnb-aw2s",
