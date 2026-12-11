@@ -138,8 +138,8 @@ def test_churn_cycle():
 
 def test_rfsim_channel():
     config = emulation.rfsim_channel(3)
-    assert config["rfsimulator"]["options"] == ["chanmod"]
-    assert config["rfsimulator"]["serveraddr"] == "server"
+    assert config["rfsimulator"][0]["options"] == ["chanmod"]
+    assert config["rfsimulator"][0]["serveraddr"] == "server"
     models = config["channelmod"]["modellist_rfsimu_1"]
     assert config["channelmod"]["modellist"] == "modellist_rfsimu_1"
     assert [model["model_name"] for model in models] == [
