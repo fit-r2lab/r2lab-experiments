@@ -92,11 +92,12 @@ def rfsim_channel(
     Advanced configuration of an OAI gNB for an AWGN channel on the uplink, as in oai5g-rru.
 
     The ``chanmod`` option of the gNB (server) applies the model ``rfsimu_channel_ue<n>`` to what it receives from its
-    n-th connected UE (n from 0), hence one model per UE.
+    n-th connected UE (n from 0), hence one model per UE. The rfsimulator section is a list (one element per RU):
+    the YAML configuration of OAI crashes the gNB (segmentation fault) when it is a mapping.
     """
     models = [_awgn_model(f"rfsimu_channel_ue{index}", ploss_db, noise_power_db) for index in range(nb_ues)]
     return {
-        "rfsimulator": {"serveraddr": "server", "serverport": 4043, "options": ["chanmod"], "modelname": "AWGN"},
+        "rfsimulator": [{"serveraddr": "server", "serverport": 4043, "options": ["chanmod"], "modelname": "AWGN"}],
         "channelmod": {"max_chan": 10, "modellist": "modellist_rfsimu_1", "modellist_rfsimu_1": models},
     }
 
