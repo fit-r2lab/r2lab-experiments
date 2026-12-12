@@ -1,0 +1,137 @@
+import asyncio
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
+import pytest
+
+from r2lab_experiments import ci, reservation
+from r2lab_experiments.reservation import Plan
+
+# 10:27 UTC = 11:27 in Paris (POS calendar): windows 10:20-12:20 UTC, 11:20-13:20 Paris
+NOW = datetime(2026, 12, 8, 10, 27, 5, tzinfo=UTC)
+LOCAL_NOW = datetime(2026, 12, 8, 11, 27, 5)
+
+
+def entry(nodes, owner, start, end, entry_id=7):
+    return {"id": entry_id, "nodes": nodes, "owner": owner, "start_date": start, "end_date": end}
+
+
+def lease(slice_name, t_from, t_until, lease_id=1):
+    return {"id": lease_id, "slice_name": slice_name, "t_from": t_from, "t_until": t_until}
+
+
+def test_window_is_at_most_two_hours():
+    assert reservation._window(LOCAL_NOW, 120) == (datetime(2026, 12, 8, 11, 20), datetime(2026, 12, 8, 13, 20))
+    for minutes in (5, 121):
+        with pytest.raises(ValueError, match="from 10 to 120 minutes"):
+            reservation._window(LOCAL_NOW, minutes)
+
+
+def test_pos_plan():
+    ours = entry(["sopnode-f3"], "turletti", "2026-12-08 11:00:00", "2026-12-08 11:40:00")
+    # ours now: kept as it is, not extended
+    assert reservation.pos_plan([ours], "sopnode-f3", "turletti", LOCAL_NOW, 120) == Plan(
+        "sopnode-f3", keep=True, end=datetime(2026, 12, 8, 11, 40)
+    )
+    # free (ours ended, other later): reserved for the whole window
+    ended = entry(["sopnode-f4"], "turletti", "2026-12-08 09:00:00", "2026-12-08 11:20:00")
+    later = entry(["sopnode-f4"], "alice", "2026-12-08 13:20:00", "2026-12-08 14:00:00")
+    assert reservation.pos_plan([ended, later], "sopnode-f4", "turletti", LOCAL_NOW, 120) == Plan(
+        "sopnode-f4", keep=False, end=datetime(2026, 12, 8, 13, 20)
+    )
+    with pytest.raises(ci.TestbedBusy, match="sopnode-f4 reserved by alice from 13:00 to 14:00"):
+        reservation.pos_plan(
+            [entry(["sopnode-f4"], "alice", "2026-12-08 13:00:00", "2026-12-08 14:00:00")],
+            "sopnode-f4",
+            "turletti",
+            LOCAL_NOW,
+            120,
+        )
+
+
+def test_r2lab_plan():
+    ours = lease("diana_sopnode", "2026-12-08T10:00:00+00:00", "2026-12-08T11:00:00+00:00")
+    assert reservation.r2lab_plan([ours], "diana_sopnode", NOW, 120) == Plan(
+        "R2Lab", keep=True, end=datetime(2026, 12, 8, 11, 0, tzinfo=UTC)
+    )
+    assert reservation.r2lab_plan([], "diana_sopnode", NOW, 60) == Plan(
+        "R2Lab", keep=False, end=datetime(2026, 12, 8, 11, 20, tzinfo=UTC)
+    )
+    other = lease("alice", "2026-12-08T11:00:00+00:00", "2026-12-08T12:00:00+00:00")
+    with pytest.raises(ci.TestbedBusy, match="R2Lab leased to alice from 11:00 to 12:00 UTC"):
+        reservation.r2lab_plan([other], "diana_sopnode", NOW, 120)
+
+
+def prov(nodes=("sopnode-f3",), r2lab=True):
+    def item(provisioner):
+        return SimpleNamespace(provisioner=provisioner)
+
+    return SimpleNamespace(
+        deployment_model=SimpleNamespace(
+            nodes={"node1": item("bi"), **{node: item("pos") for node in nodes}},
+            rus={"benetel1": item("r2lab" if r2lab else "bi")},
+            ues={},
+            provisioners={
+                "pos": SimpleNamespace(params=SimpleNamespace(testbed="sophia", timezone="Europe/Paris")),
+                "r2lab": SimpleNamespace(params=SimpleNamespace(r2lab_slice="diana_sopnode")),
+            },
+        )
+    )
+
+
+def run(monkeypatch, model, entries=(), leases=(), refuse=False, calls=None):
+    """Run reserve at NOW against fake POS and R2Lab APIs; returns the plans and the actions."""
+    calls = [] if calls is None else calls
+    monkeypatch.setattr(ci, "pos_calendar", lambda testbed: list(entries))
+    monkeypatch.setattr(ci, "_r2lab_login", lambda params: ("https://r2labapi.inria.fr", "T"))
+    monkeypatch.setattr(ci, "_request", lambda method, url, body=None, token=None: list(leases))
+
+    def create_pos_entry(nodes, start, end):
+        calls.append(("pos", tuple(nodes), f"{start:%H:%M}", f"{end:%H:%M}"))
+        return 21
+
+    def create_r2lab_lease(api, token, body):
+        calls.append(("r2lab", body["t_from"], body["t_until"]))
+        if refuse:
+            raise ci.TestbedBusy("R2Lab not reserved: 409")
+        return 14400
+
+    monkeypatch.setattr(ci, "create_pos_entry", create_pos_entry)
+    monkeypatch.setattr(ci, "create_r2lab_lease", create_r2lab_lease)
+    monkeypatch.setattr(ci, "delete_pos_entry", lambda nodes, entry_id: calls.append(("delete", entry_id)))
+    plans = asyncio.run(reservation.reserve(model, "turletti", 120, now=NOW))
+    return plans, calls
+
+
+def test_reserve_free_resources(monkeypatch):
+    _, calls = run(monkeypatch, prov(("sopnode-f3", "sopnode-f4")))
+    assert calls == [
+        ("pos", ("sopnode-f3", "sopnode-f4"), "11:20", "13:20"),
+        ("r2lab", "2026-12-08T10:20:00+0000", "2026-12-08T12:20:00+0000"),
+    ]
+
+
+def test_reserve_keeps_our_reservations(monkeypatch):
+    ours = entry(["sopnode-f3"], "turletti", "2026-12-08 11:00:00", "2026-12-08 12:00:00")
+    our_lease = lease("diana_sopnode", "2026-12-08T10:00:00+00:00", "2026-12-08T11:00:00+00:00")
+    plans, calls = run(monkeypatch, prov(), entries=[ours], leases=[our_lease])
+    assert calls == []
+    assert all(plan.keep for plan in plans)
+
+
+def test_reserve_without_r2lab(monkeypatch):
+    _, calls = run(monkeypatch, prov(r2lab=False))
+    assert calls == [("pos", ("sopnode-f3",), "11:20", "13:20")]
+
+
+def test_reserve_busy_reserves_nothing(monkeypatch):
+    other = lease("alice", "2026-12-08T11:00:00+00:00", "2026-12-08T12:00:00+00:00")
+    with pytest.raises(ci.TestbedBusy, match="alice"):
+        run(monkeypatch, prov(), leases=[other])
+
+
+def test_reserve_deletes_the_pos_entry_when_r2lab_is_refused(monkeypatch):
+    calls = []
+    with pytest.raises(ci.TestbedBusy, match="409"):
+        run(monkeypatch, prov(), refuse=True, calls=calls)
+    assert calls[0][0] == "pos" and calls[-1] == ("delete", 21)
