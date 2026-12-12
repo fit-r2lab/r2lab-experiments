@@ -65,15 +65,20 @@ The first cell of each notebook installs this repository (with `nador==1.1.1`) a
 every notebook (UE configure, kubelet parameters, miscellaneous data in the rendered files), over the `ifran==0.0.6`
 that NADOR 1.1.1 requires. Restart the kernel after it.
 
-Next to the notebooks or at the root of this repository, a `.env` file (never committed) holds the R2Lab credentials:
+Next to the notebooks or at the root of this repository, a `.env` file (never committed) holds the R2Lab credentials
+and the SLICES account, owner of the reservations in the POS calendar:
 
 ```
 R2LAB_SLICE=<your R2Lab slice>
 R2LAB_EMAIL=<your R2Lab email>
 R2LAB_PASSWORD=<your R2Lab password>
+SLICES_USER=<your SLICES account>
 ```
 
-The SLICES CLI must be logged in (`slices auth login`), and the POS nodes reserved. Only the RAN nodes are servers
+The SLICES CLI must be logged in (`slices auth login`). R2Lab and the POS nodes are shared resources with exclusive
+use, reserved for 2 hours at most: before provisioning, each notebook reserves those of its deployment model
+(`r2lab_experiments.reservation`), keeps those already reserved by you as they are, and stops, reserving nothing, when
+one is reserved by someone else. Only the RAN nodes are servers
 (POS: `sopnode-f1`/`f2` for AW2S, `sopnode-f3`/`f4` for Benetel); the Kubernetes control plane, the core, the CUs, the
 RIC and the monitoring run on VMs (BI), destroyed by the last cell of each notebook, which also powers off the RUs and
 the UEs and frees the POS nodes.
