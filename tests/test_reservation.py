@@ -135,3 +135,51 @@ def test_reserve_deletes_the_pos_entry_when_r2lab_is_refused(monkeypatch):
     with pytest.raises(ci.TestbedBusy, match="409"):
         run(monkeypatch, prov(), refuse=True, calls=calls)
     assert calls[0][0] == "pos" and calls[-1] == ("delete", 21)
+
+
+def test_release_deletes_only_what_reserve_made(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ci, "_slices_pos", lambda *args: calls.append(("use", args[-1])))
+    monkeypatch.setattr(
+        ci, "delete_pos_entry", lambda nodes, entry_id: calls.append(("delete", tuple(nodes), entry_id))
+    )
+    monkeypatch.setattr(ci, "delete_r2lab_lease", lambda params, lease_id: calls.append(("end", lease_id)) or "T")
+    end = datetime(2026, 12, 8, 13, 20)
+    plans = [
+        Plan("sopnode-f3", keep=False, end=end, reservation_id=21),
+        Plan("sopnode-f4", keep=False, end=end, reservation_id=21),
+        Plan("sopnode-f1", keep=True, end=end),
+        Plan("R2Lab", keep=False, end=end, reservation_id=14400),
+    ]
+    assert asyncio.run(reservation.release(prov(), plans)) == {}
+    assert calls == [("use", "sophia"), ("delete", ("sopnode-f3", "sopnode-f4"), 21), ("end", 14400)]
+    # released: nothing is deleted twice
+    calls.clear()
+    assert asyncio.run(reservation.release(prov(), plans)) == {}
+    assert calls == []
+
+
+def test_release_reports_failures_and_tries_again(monkeypatch):
+    def refuse(nodes, entry_id):
+        raise RuntimeError("POS down")
+
+    monkeypatch.setattr(ci, "_slices_pos", lambda *args: "")
+    monkeypatch.setattr(ci, "delete_pos_entry", refuse)
+    monkeypatch.setattr(ci, "delete_r2lab_lease", lambda params, lease_id: "T")
+    plans = [
+        Plan("sopnode-f3", keep=False, end=NOW, reservation_id=21),
+        Plan("R2Lab", keep=False, end=NOW, reservation_id=3),
+    ]
+    failed = asyncio.run(reservation.release(prov(), plans))
+    assert list(failed) == ["POS entry 21"]
+    assert plans[0].reservation_id == 21 and plans[1].reservation_id is None
+
+
+def test_reserve_records_its_reservations(monkeypatch):
+    ours = entry(["sopnode-f4"], "turletti", "2026-12-08 11:00:00", "2026-12-08 12:00:00")
+    plans, _ = run(monkeypatch, prov(("sopnode-f3", "sopnode-f4")), entries=[ours])
+    assert [(plan.resource, plan.reservation_id) for plan in plans] == [
+        ("sopnode-f3", 21),
+        ("sopnode-f4", None),
+        ("R2Lab", 14400),
+    ]
