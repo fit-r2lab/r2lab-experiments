@@ -81,7 +81,7 @@ use, reserved for 2 hours at most: before provisioning, each notebook reserves t
 one is reserved by someone else. Only the RAN nodes are servers
 (POS: `sopnode-f1`/`f2` for AW2S, `sopnode-f3`/`f4` for Benetel); the Kubernetes control plane, the core, the CUs, the
 RIC and the monitoring run on VMs (BI), destroyed by the last cell of each notebook, which also powers off the RUs and
-the UEs and frees the POS nodes.
+the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reservations made by the notebook.
 
 ## What `r2lab_experiments` provides, until IFRAN has it
 

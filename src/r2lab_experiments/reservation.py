@@ -8,6 +8,8 @@ R2Lab and the sopnode servers are shared, exclusive and scarce: a reservation la
 - reserves a free resource from now for ``minutes`` (R2Lab leases and POS entries start on 10-minute steps);
 - reserves nothing when a resource is reserved by someone else within that period (``TestbedBusy``).
 
+``release`` deletes the reservations made by ``reserve`` (not those it kept), at the end of the experiment.
+
 The deployment model keeps ``attempt_reservation: false``: the reserve role of IFRAN creates a POS entry without
 reading the calendar, and powers the whole of R2Lab off after its lease.
 """
@@ -31,6 +33,8 @@ class Plan:
     resource: str
     keep: bool
     end: datetime
+    # POS calendar entry or R2Lab lease made by ``reserve``, None when kept or released
+    reservation_id: int | None = None
 
 
 def _window(now: datetime, minutes: int) -> tuple[datetime, datetime]:
@@ -114,6 +118,9 @@ async def reserve(prov: Any, owner: str, minutes: int = MAX_MINUTES, now: dateti
             start, end = _window(local_now, minutes)
             entry_id = await asyncio.to_thread(ci.create_pos_entry, free_nodes, start, end)
             print(f"POS: entry {entry_id} for {', '.join(free_nodes)} from {start:%H:%M} to {end:%H:%M}")
+            for plan in plans:
+                if plan.resource in free_nodes:
+                    plan.reservation_id = entry_id
         if r2lab is not None and any(plan.resource == "R2Lab" and not plan.keep for plan in plans):
             start, end = _window(now, minutes)
             body = {
@@ -124,9 +131,47 @@ async def reserve(prov: Any, owner: str, minutes: int = MAX_MINUTES, now: dateti
             }
             lease_id = await asyncio.to_thread(ci.create_r2lab_lease, api, token, body)
             print(f"R2Lab: lease {lease_id} of {r2lab.r2lab_slice} from {start:%H:%M} to {end:%H:%M} UTC")
+            plans[-1].reservation_id = lease_id
     except BaseException:
         if entry_id is not None:
             await asyncio.to_thread(ci.delete_pos_entry, free_nodes, entry_id)
             print(f"POS: entry {entry_id} deleted")
         raise
     return plans
+
+
+async def release(prov: Any, plans: list[Plan]) -> dict[str, Exception]:
+    """
+    Delete the reservations made by ``reserve`` (``plans``), after the nodes are freed and the RUs and UEs powered off.
+
+    A running R2Lab lease ends at the start of the current 10-minute step. Returns what failed; a released plan has no
+    ``reservation_id`` any more, so that a next call only tries the others again.
+    """
+    model = prov.deployment_model
+    failed: dict[str, Exception] = {}
+    entries: dict[int, list[Plan]] = {}
+    for plan in plans:
+        if plan.resource != "R2Lab" and plan.reservation_id is not None:
+            entries.setdefault(plan.reservation_id, []).append(plan)
+    if entries:
+        await asyncio.to_thread(ci._slices_pos, "testbed", "use", model.provisioners["pos"].params.testbed)
+    for entry_id, entry_plans in entries.items():
+        nodes = [plan.resource for plan in entry_plans]
+        try:
+            await asyncio.to_thread(ci.delete_pos_entry, nodes, entry_id)
+            print(f"POS: entry {entry_id} of {', '.join(nodes)} deleted")
+            for plan in entry_plans:
+                plan.reservation_id = None
+        except Exception as exc:  # noqa: BLE001 - delete the others
+            failed[f"POS entry {entry_id}"] = exc
+    for plan in plans:
+        if plan.resource == "R2Lab" and plan.reservation_id is not None:
+            try:
+                t_until = await asyncio.to_thread(
+                    ci.delete_r2lab_lease, model.provisioners["r2lab"].params, plan.reservation_id
+                )
+                print(f"R2Lab: lease {plan.reservation_id} ended at {t_until}")
+                plan.reservation_id = None
+            except Exception as exc:  # noqa: BLE001 - report it
+                failed[f"R2Lab lease {plan.reservation_id}"] = exc
+    return failed
