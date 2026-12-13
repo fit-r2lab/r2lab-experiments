@@ -8,8 +8,8 @@ Save what a notebook shows into the directory of its run: the text it prints and
 - ``figures/<session>-<number>-<title>.png``: each figure shown with ``plt.show()`` (session: UTC time of the call).
 
 The recording follows the kernel, not a cell: it goes on in the cells after the call, until ``record_outputs`` is
-called with another run directory or ``stop_outputs`` is called. Calling it again with the same directory changes nothing, so a cell can call it
-each time it runs. A reload of this module keeps the recording in place.
+called with another run directory or ``stop_outputs`` is called. Calling it again with the same directory changes
+nothing, so a cell can call it each time it runs. A reload of this module keeps the recording in place.
 """
 
 import re
@@ -49,11 +49,13 @@ class OutputRecorder:
 
     # File-like interface of sys.stdout
     def write(self, text: str) -> int:
+        """Write ``text`` to the kernel stream and, when recording, to ``outputs.txt``."""
         if self.file is not None:
             self.file.write(text)
         return self.stream.write(text)
 
     def writelines(self, lines: Any) -> None:
+        """Write each of ``lines``."""
         for line in lines:
             self.write(line)
 
@@ -64,11 +66,13 @@ class OutputRecorder:
         self.directory, self.file = None, None
 
     def flush(self) -> None:
+        """Flush ``outputs.txt`` and the kernel stream."""
         if self.file is not None:
             self.file.flush()
         self.stream.flush()
 
-    def __getattr__(self, name: str) -> Any:  # encoding, isatty, fileno...: those of the kernel stream
+    def __getattr__(self, name: str) -> Any:
+        """Other attributes (encoding, isatty, fileno...): those of the kernel stream."""
         return getattr(self.stream, name)
 
     def cell(self, code: str) -> None:

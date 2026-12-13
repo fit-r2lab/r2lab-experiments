@@ -61,7 +61,7 @@ def test_noise_command():
     command = noise.command()
     assert command.startswith("PYTHONUNBUFFERED=1 timeout -s INT 1800 uhd_siggen --sine")
     assert "-f 3475000000 -s 15000000 -g 89 -m 0.15 -x 1000000" in command
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="waveform must be one of"):
         NoiseGenerator("s", 2, freq=1, rate=1, gain=1, waveform="square")
 
 
@@ -256,7 +256,7 @@ def test_noise_on_a_server_runs_through_its_ssh(monkeypatch, tmp_path):
 
 
 def test_power_n3xx_off_exits_1(monkeypatch):
-    """rhubarbe pdu off exits with code 1 once the outlet is off (2026-11-29): the printed state decides."""
+    """``rhubarbe pdu off`` exits with code 1 once the outlet is off (2026-11-29): the printed state decides."""
     output = "Doing a soft TURN OFF on device n320\npdu2 chain-0@outlet-2 (n320): OFF\n"
 
     async def fake_run(args, timeout):
@@ -280,7 +280,7 @@ def test_power_n3xx_and_wait_usrp(monkeypatch):
     monkeypatch.setattr(interference, "_run", fake_run)
     asyncio.run(interference.power_n3xx("s", "n320", on=True))
     assert calls == ["rhubarbe pdu on n320"]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="usrp must be one of"):
         asyncio.run(interference.power_n3xx("s", "x310", on=True))
     assert asyncio.run(interference.wait_usrp(["ssh", "h"], "addr=192.168.3.152", period=0)) == "ok"
     assert calls[-1].endswith("uhd_find_devices --args addr=192.168.3.152")
@@ -390,14 +390,15 @@ def test_csi_rb_snr_recovers_the_snr_of_each_rb(tmp_path):
     rbs, snr, used = interference.csi_rb_snr(path, "c6f9")
     assert rbs == list(range(1, 59))  # edges left out
     assert used == 200 * 2 * 58
-    by_rb = dict(zip(rbs, snr))
+    by_rb = dict(zip(rbs, snr, strict=True))
     assert all(abs(by_rb[rb] - 15) < 1 for rb in range(2, 18))
     assert all(abs(by_rb[rb] - 5) < 1 for rb in range(22, 38))  # E|Ĥ|² minus the noise: no bias at low SNR
 
 
 def _csi_receiver(path, *, ue_gain_db=0.0, noise_db_per_rb=None, delay_ns=0.0, occasions=200, n_rb=40, seed=5):
     """CSI cut as the receiver sees it: the channel scaled by the UE power, a timing offset (linear phase across the
-    RBs), plus a receiver noise independent of the UE (its power per RB in dB, 0 dB by default)."""
+    RBs), plus a receiver noise independent of the UE (its power per RB in dB, 0 dB by default).
+    """
     import random
 
     rng = random.Random(seed)
@@ -425,7 +426,7 @@ def test_signal_follows_the_ue_power_noise_follows_the_receiver(tmp_path):
     """UE power +3 dB (power control) and noise +10 dB on RBs 20-39 (emission): each shows in its own term."""
     base, during = tmp_path / "base.csv.gz", tmp_path / "during.csv.gz"
     _csi_receiver(base)
-    _csi_receiver(during, ue_gain_db=3.0, noise_db_per_rb={rb: 10.0 for rb in range(20, 40)})
+    _csi_receiver(during, ue_gain_db=3.0, noise_db_per_rb=dict.fromkeys(range(20, 40), 10.0))
     out_base, out_during = _band(base, range(2, 18)), _band(during, range(2, 18))
     in_base, in_during = _band(base, range(23, 38)), _band(during, range(23, 38))
     assert out_during[0] - out_base[0] == pytest.approx(3, abs=0.3)  # signal: the UE power, everywhere
@@ -496,9 +497,9 @@ def test_noise_signal_slope():
 
 
 def test_noise_rise_and_band_means():
-    baseline = {rb: 0.0 for rb in range(20)}
-    recovery = {rb: 1.0 for rb in range(20)}
-    during = {rb: 1.0 for rb in range(20)} | {rb: 9.0 for rb in range(8, 12)}
+    baseline = dict.fromkeys(range(20), 0.0)
+    recovery = dict.fromkeys(range(20), 1.0)
+    during = dict.fromkeys(range(20), 1.0) | dict.fromkeys(range(8, 12), 9.0)
     rise = interference.noise_rise(baseline, during, recovery, smooth_rbs=1)
     assert rise[0] == 0 and rise[9] == pytest.approx(8)  # against the highest reference
     means = interference.band_means(rise, range(8, 12))
@@ -511,9 +512,9 @@ def test_noise_rise_and_band_means():
 
 
 def test_snr_change_against_both_references():
-    baseline = {rb: 12.0 for rb in range(10)}
-    recovery = {rb: 14.0 for rb in range(10)}
-    interference_snr = {rb: 11.0 for rb in range(10)} | {3: 8.0, 4: 7.0}
+    baseline = dict.fromkeys(range(10), 12.0)
+    recovery = dict.fromkeys(range(10), 14.0)
+    interference_snr = dict.fromkeys(range(10), 11.0) | {3: 8.0, 4: 7.0}
     # compared with the lowest reference (baseline): RB 0 is 1 dB down, not 3 dB as against the recovery
     raw = interference.snr_change(baseline, interference_snr, recovery, smooth_rbs=1)
     assert raw[0] == pytest.approx(-1) and raw[4] == pytest.approx(-5)
@@ -523,7 +524,7 @@ def test_snr_change_against_both_references():
 
 
 def test_impacted_rbs_merges_small_gaps():
-    change = {rb: 0.0 for rb in range(30)} | {rb: -3.0 for rb in (2, 3, 4, 6, 7, 20, 21)}
+    change = dict.fromkeys(range(30), 0.0) | dict.fromkeys((2, 3, 4, 6, 7, 20, 21), -3.0)
     assert interference.impacted_rbs(change) == [(2, 7), (20, 21)]
     assert interference.impacted_rbs(change, max_gap=0) == [(2, 4), (6, 7), (20, 21)]
     assert interference.impacted_rbs(change, margin_db=3.5) == []
@@ -543,7 +544,7 @@ def test_emission_bands_follow_uhd_siggen():
     assert interference.emission_bands("const", f, r, 1e6) == [(f, f)]
     assert interference.emission_bands("2tone", f, r, 2e6) == [(3452e6, 3452e6), (3448e6, 3448e6)]
     assert interference.emission_bands("sweep", f, r, 10e6) == [(3445e6, 3455e6)]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="unknown uhd_siggen waveform"):
         interference.emission_bands("square", f, r)
 
 
@@ -619,7 +620,7 @@ def test_hit_summary_and_load_impacts(tmp_path):
 
 def test_snr_fluctuation_ignores_the_drift():
     baseline = {rb: 12.0 + (0.5 if rb % 2 else -0.5) for rb in range(40)}
-    recovery = {rb: 14.0 for rb in range(40)}  # 2 dB of drift: removed
+    recovery = dict.fromkeys(range(40), 14.0)  # 2 dB of drift: removed
     assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=1) == pytest.approx(0.506, abs=0.01)
     assert interference.snr_fluctuation_db(baseline, recovery, smooth_rbs=5) < 0.15  # the averaging lowers it
     assert interference.snr_fluctuation_db({1: 1.0}, {1: 2.0}) == 0.0
@@ -684,8 +685,7 @@ def test_restart_n3xx(monkeypatch):
 def test_csi_occasions_dated_from_the_batch_timestamp(tmp_path):
     """Each batch ends at its TIMESTAMP: an occasion is dated by the frames that follow it, across the SFN wrap."""
     lines = [CSI_HEADER.rstrip("\n"), "# TIMESTAMP: 2026-11-30 11:51:26"]
-    for frame in (1020, 1022, 2, 4):
-        lines.append(f"{frame},14,0xc6f9,0,0,0,10,10")
+    lines.extend(f"{frame},14,0xc6f9,0,0,0,10,10" for frame in (1020, 1022, 2, 4))
     path = tmp_path / "csi.csv"
     path.write_text("\n".join(lines) + "\n")
     end = calendar.timegm((2026, 11, 30, 11, 51, 26, 0, 0, 0)) + 0.5
@@ -724,9 +724,12 @@ def test_signal_following_noise():
     """A noise term at signal - 35 dB: fitted from the UE power change, None when the UE power does not move."""
     rbs = range(60)
     signal = {rb: 60 + 8 * math.sin(rb / 7) for rb in rbs}  # frequency selective channel
-    thermal = {rb: 32.0 for rb in rbs}
+    thermal = dict.fromkeys(rbs, 32.0)
     k = 10 ** (-35 / 10)
-    noise_of = lambda s: {rb: 10 * math.log10(10 ** (thermal[rb] / 10) + k * 10 ** (s[rb] / 10)) for rb in rbs}
+
+    def noise_of(s):
+        return {rb: 10 * math.log10(10 ** (thermal[rb] / 10) + k * 10 ** (s[rb] / 10)) for rb in rbs}
+
     louder = {rb: value + 7 for rb, value in signal.items()}  # power control: UE +7 dB
     fitted = interference.signal_following_noise(louder, noise_of(louder), signal, noise_of(signal), rbs)
     assert 10 * math.log10(fitted) == pytest.approx(-35, abs=0.01)

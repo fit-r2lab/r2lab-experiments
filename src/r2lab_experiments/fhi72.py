@@ -56,6 +56,7 @@ class Fhi72NodeParams(StrictBaseModel):
 
     @model_validator(mode="after")
     def validate_planes(self) -> Self:
+        """One C-plane VF and one U-plane VF, on the same VLAN."""
         planes = sorted(vf.plane for vf in self.vfs)
         if planes != ["C", "U"]:
             raise ValueError("Configure exactly one C-plane VF and one U-plane VF.")
@@ -64,6 +65,7 @@ class Fhi72NodeParams(StrictBaseModel):
         return self
 
     def vf(self, plane: Literal["U", "C"]) -> Fhi72VF:
+        """VF of the ``plane``."""
         return next(vf for vf in self.vfs if vf.plane == plane)
 
 
@@ -101,7 +103,7 @@ def benetel_tdd_config(radio_config) -> dict[str, str]:
     pattern = "D" * tdd.nrofDownlinkSlots + ("S" if has_special_slot else "") + "U" * tdd.nrofUplinkSlots
     if len(pattern) != slots:
         raise ValueError(f"TDD pattern {pattern!r} does not fill its {slots}-slot period.")
-    if 2 * slots > 10:
+    if 2 * slots > 10:  # noqa: PLR2004
         raise ValueError(f"Benetel supports at most five slots per TDD period; got {slots}.")
 
     guard_symbols = 14 - tdd.nrofDownlinkSymbols - tdd.nrofUplinkSymbols

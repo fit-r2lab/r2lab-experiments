@@ -34,7 +34,7 @@ async def _new_sessions(core: Any, supis: dict[str, str], since: float) -> dict[
     return found
 
 
-async def connect_ues(
+async def connect_ues(  # noqa: PLR0917
     ue: Any,
     core: Any,
     ues: list[str] | None = None,

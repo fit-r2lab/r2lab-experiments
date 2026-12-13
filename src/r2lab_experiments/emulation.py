@@ -32,7 +32,7 @@ RFSIM_PLOSS_DB = 0
 RFSIM_NOISE_POWER_DB = -30
 
 
-def check_choices(
+def check_choices(  # noqa: PLR0917
     core: str, ran: str, nb_ues: int, scenario: str, csi: bool, channel: str = "awgn", links: str = "uplink"
 ) -> bool:
     """
@@ -53,7 +53,7 @@ def check_choices(
         raise ValueError("OCUDU over ZeroMQ: one srsUE per gNB, set NB_UES = 1")
     if scenario == "churn" and ran != "ueransim":
         raise ValueError("The churn scenario is for UERANSIM only")
-    if scenario == "iperf_simultaneous" and nb_ues < 2:
+    if scenario == "iperf_simultaneous" and nb_ues < 2:  # noqa: PLR2004
         raise ValueError("iperf_simultaneous needs NB_UES >= 2")
     if channel not in CHANNELS:
         raise ValueError(f"CHANNEL must be one of {CHANNELS}, not {channel!r}")
@@ -164,7 +164,7 @@ INSTALL_PING = [
 
 
 def ping_command(target: str, interface: str, count: int, size: int) -> list[str]:
-    """ping of ``count`` packets of ``size`` data bytes from ``interface``, 0.2 s apart."""
+    """``ping`` of ``count`` packets of ``size`` data bytes from ``interface``, 0.2 s apart."""
     return ["ping", "-n", "-c", str(count), "-i", "0.2", "-s", str(size), "-I", interface, target]
 
 
@@ -187,8 +187,10 @@ def parse_ping(output: str) -> dict[str, Any]:
     return result
 
 
-async def run_ping(ue: Any, clients: list[str], target: str, interface: str, count: int, size: int) -> dict:
-    """ping from ``clients`` at once (one call: IFRAN runs the UE commands in parallel); parsed result per UE."""
+async def run_ping(  # noqa: PLR0917
+    ue: Any, clients: list[str], target: str, interface: str, count: int, size: int
+) -> dict:
+    """``ping`` from ``clients`` at once (one call: IFRAN runs the UE commands in parallel); parsed result per UE."""
     try:
         outputs = await ue.run_command(
             command=ping_command(target, interface, count, size), components=clients, quiet=True, flatten=False

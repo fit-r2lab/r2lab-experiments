@@ -40,7 +40,7 @@ class Plan:
 
 def _window(now: datetime, minutes: int) -> tuple[datetime, datetime]:
     """Reservation period on 10-minute steps, ``minutes`` long at most, starting at the step of ``now``."""
-    if not 10 <= minutes <= MAX_MINUTES:
+    if not 10 <= minutes <= MAX_MINUTES:  # noqa: PLR2004
         raise ValueError(f"A reservation lasts from 10 to {MAX_MINUTES} minutes, not {minutes}")
     start = ci._floor(now)
     return start, ci._floor(start + timedelta(minutes=minutes))
@@ -84,7 +84,9 @@ def r2lab_plan(leases: list[dict], r2lab_slice: str, now: datetime, minutes: int
     return Plan("R2Lab", keep=False, end=end)
 
 
-async def reserve(prov: Any, owner: str, minutes: int = MAX_MINUTES, now: datetime | None = None) -> list[Plan]:
+async def reserve(  # noqa: C901
+    prov: Any, owner: str, minutes: int = MAX_MINUTES, now: datetime | None = None
+) -> list[Plan]:
     """
     Reserve R2Lab and the POS nodes of ``prov``'s deployment model that are not reserved by us, or nothing.
 

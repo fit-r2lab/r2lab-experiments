@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,8 +61,8 @@ def _request(method: str, url: str, body: Any = None, token: str | None = None, 
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)  # noqa: S310 - https URLs of the config
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
         text = response.read().decode()
     try:
         return json.loads(text)
@@ -92,7 +93,8 @@ def _r2lab_login(params: Any) -> tuple[str, str]:
 
 def r2lab_lease_body(leases: list[dict], params: Any, now: datetime) -> dict | None:
     """
-    Body of the lease to create for ``params.reservation_period`` minutes from now, None when a lease of ours covers them.
+    Body of the lease to create for ``params.reservation_period`` minutes from now, None when a lease of ours covers
+    them.
 
     A running lease of ``params.r2lab_slice`` that ends too early is extended by the new lease. Raises ``TestbedBusy``
     when a lease of another slice overlaps the period.
@@ -107,7 +109,8 @@ def r2lab_lease_body(leases: list[dict], params: Any, now: datetime) -> dict | N
         t_from, t_until = datetime.fromisoformat(lease["t_from"]), datetime.fromisoformat(lease["t_until"])
         if lease["slice_name"] != params.r2lab_slice and t_from < end and t_until > _floor(now):
             raise TestbedBusy(
-                f"R2Lab leased to {lease['slice_name']} from {t_from:%H:%M} to {t_until:%H:%M} UTC (lease {lease['id']})"
+                f"R2Lab leased to {lease['slice_name']} from {t_from:%H:%M} to {t_until:%H:%M} UTC"
+                f" (lease {lease['id']})"
             )
     if start >= end:
         return None
@@ -124,7 +127,7 @@ def create_r2lab_lease(api: str, token: str, body: dict) -> int | None:
     try:
         lease = _request("POST", f"{api}/leases", body, token=token)
     except urllib.error.HTTPError as exc:
-        if exc.code == 409:
+        if exc.code == HTTPStatus.CONFLICT:
             raise TestbedBusy(f"R2Lab not reserved: {exc.read().decode(errors='replace')}") from exc
         raise
     return lease.get("id") if isinstance(lease, dict) else None
@@ -143,7 +146,7 @@ def delete_r2lab_lease(params: Any, lease_id: int) -> str | None:
 
 def _slices_pos(*args: str) -> str:
     """Output of a ``slices pos`` command."""
-    return subprocess.run(["slices", "pos", *args], check=True, capture_output=True, text=True).stdout
+    return subprocess.run(["slices", "pos", *args], check=True, capture_output=True, text=True).stdout  # noqa: S603, S607
 
 
 def pos_calendar(testbed: str) -> list[dict]:
@@ -172,7 +175,8 @@ def pos_start(entries: list[dict], node: str, owner: str, start: datetime, end: 
     for entry, entry_start, entry_end in periods:
         if entry_start < end and entry_end > start:
             raise TestbedBusy(
-                f"{node} reserved by {entry['owner']} from {entry_start:%H:%M} to {entry_end:%H:%M} (entry {entry['id']})"
+                f"{node} reserved by {entry['owner']} from {entry_start:%H:%M} to {entry_end:%H:%M}"
+                f" (entry {entry['id']})"
             )
     return start if start < end else None
 
@@ -206,7 +210,7 @@ def power_off_r2lab(params: Any) -> None:
     _request("POST", f"{base_url}/power/r2lab-all/power_off", token=token, timeout=300)
 
 
-async def reserve_testbed(
+async def reserve_testbed(  # noqa: PLR0917
     build_prov: Callable[[str], Any],
     candidates: list[str],
     nodes: list[str],
@@ -400,6 +404,6 @@ def _release_saved(directory: Path) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] != "release":
+    if len(sys.argv) != 3 or sys.argv[1] != "release":  # noqa: PLR2004
         raise SystemExit(f"usage: python -m {__spec__.name} release <notebook directory>")
     raise SystemExit(_release_saved(Path(sys.argv[2])))

@@ -109,7 +109,10 @@ POS = SimpleNamespace(testbed="sophia", timezone="Europe/Paris", reservation_per
 
 
 def reserve(monkeypatch, entries=(), leases=(), refuse=(), calls=None, directory=None):
-    """Run reserve_testbed at NOW (11:27 in Paris: window 11:20-12:30) against fake APIs; returns the result and actions."""
+    """
+    Run reserve_testbed at NOW (11:27 in Paris: window 11:20-12:30) against fake APIs; returns the result and
+    actions.
+    """
     calls = [] if calls is None else calls
     prov = SimpleNamespace(deployment_model=SimpleNamespace(provisioners={"pos": SimpleNamespace(params=POS)}))
     monkeypatch.setattr(ci, "_r2lab_params", lambda prov: R2LAB)

@@ -31,3 +31,93 @@ addopts = ["-ra", "--strict-markers", "--strict-config"]
 line-length = 120
 target-version = "py312"
 extend-exclude = ["notebooks"]
+
+[tool.ruff.lint]
+select = [
+    "ARG", # flake8-unused-arguments
+    "ASYNC", # flake8-async
+    "B", # bugbear
+    "C", # complexity
+    "COM", # flake8-commas
+    "C4", # flake8-comprehensions
+    "D", # docstrings
+    "DTZ003", # Use datetime.now(tz=) instead of datetime.utcnow()
+    "DTZ004", # Use datetime.fromtimestamp(ts, tz=) instead of datetime.utcfromtimestamp(ts)
+    "E",  # pycodestyle
+    "F", # pyflakes/autoflake
+    "G", # flake8-logging-format
+    "I", # isort
+    "ICN", # flake8-import-conventions
+    "INP", # flake8-no-pep420
+    "INT", # flake8-gettext
+    "ISC", # flake8-implicit-str-concat
+    "LOG", # flake8-logging
+    "PERF", # perflint
+    "PIE", # flake8-pie
+    "PL", # pylint
+    "PYI", # flake8-pyi
+    "PT", # flake8-pytest-style
+    "PTH", # flake8-use-pathlib
+    "Q", # flake8-quotes
+    "RET", # flake8-return
+    "RSE", # flake8-raise
+    "S", # flake8-bandit
+    "SIM", # flake8-simplify
+    "TCH", # flake8-type-checking
+    "TID", # flake8-tidy-imports
+    "TRY", # tryceratops,
+    "T20", # flake8-print
+    "UP", # pyupgrade
+    "W", # pycodestyle
+]
+
+ignore = [
+    "D107", # undocumented-public-init
+    "D202", # No blank lines allowed after function docstring
+    "D203", # 1 blank line required before class docstring
+    "D213", # Multi-line docstring summary should start at the second line
+    "S101", # allow asserts
+    "TRY003", # raise-vanilla-args
+
+    # May conflict with the formatter, https://docs.astral.sh/ruff/formatter/#conflicting-lint-rules
+    "W191",
+    "E111",
+    "E114",
+    "E117",
+    "D206",
+    "D300",
+    "Q",
+    "COM812",
+    "COM819",
+    "ISC001",
+    "PLR0913",
+    "D401",
+
+    "D212",
+    "S104",
+
+    # r2lab-experiments only
+    "T201", # print: the notebook helpers report to the user
+    "PLC0415", # import-outside-top-level: IFRAN and NADOR imported only when used
+    "D205", # summary lines of the docstrings span two lines
+    "ASYNC109", # timeout parameters are passed to SSH and HTTP calls
+]
+
+# Allow fix for all enabled rules (when `--fix`) is provided.
+fixable = ["ALL"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "S101", # allow assert in tests
+    "D1", # test functions and fakes without docstrings
+    "ARG", # fakes keep the signature of what they replace
+    "PLR2004", # expected values
+    "PT018", # composite assertions
+    "INP001", # tests are not a package
+    "PLR0917", # helpers of the tests take their fakes positionally
+    "S105", # fake credentials
+    "S106", # fake credentials
+    "S311", # seeded random data
+    "S603", # the tests run their own commands
+    "E501", # log lines copied as they are
+]

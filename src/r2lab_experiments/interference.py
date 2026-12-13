@@ -294,6 +294,7 @@ class NoiseGenerator:
     _process: asyncio.subprocess.Process | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        """Check the waveform."""
         if self.waveform not in WAVEFORMS:
             raise ValueError(f"waveform must be one of {WAVEFORMS}")
 
@@ -323,6 +324,7 @@ class NoiseGenerator:
 
     @property
     def emitting(self) -> bool:
+        """True while uhd_siggen runs."""
         return self._process is not None and self._process.returncode is None
 
     async def start(self, timeout: float = 90) -> float:
@@ -344,7 +346,8 @@ class NoiseGenerator:
         return time.time()
 
     async def _wait_ready(self) -> None:
-        assert self._process is not None and self._process.stdout is not None
+        assert self._process is not None
+        assert self._process.stdout is not None
         buffer = b""
         while True:
             chunk = await self._process.stdout.read(1024)
@@ -414,7 +417,7 @@ async def spectrum_snapshot(
     Spectrum around ``freq`` seen by the USRP of a fit node: ``uhd_rx_cfile`` captures ``seconds`` of samples, and
     numpy computes the power spectral density on the node (relative dB: the USRP is not calibrated).
     """
-    capture = "/tmp/r2lab-spectrum.cfile"
+    capture = "/tmp/r2lab-spectrum.cfile"  # noqa: S108 - on the fit node
     rx = ["uhd_rx_cfile", "-f", f"{freq:.0f}", "-r", f"{rate:.0f}", "-g", f"{gain:g}", "-N", f"{int(rate * seconds)}"]
     if usrp_args:
         rx += ["--args", usrp_args]
@@ -441,10 +444,11 @@ class LiveSpectrum:
     rate: float
     gain: float = 30
     local_port: int = 5901
-    password: str = "1234567890"
+    password: str = "1234567890"  # noqa: S105 - VNC through an SSH tunnel to localhost
     tunnel: asyncio.subprocess.Process | None = field(default=None, repr=False)
 
     def setup_commands(self) -> list[str]:
+        """Commands run on the fit node: install VNC and Xfce, start VNC and uhd_fft in it."""
         fft = shlex.join(["uhd_fft", "-f", f"{self.freq:.0f}", "-s", f"{self.rate:.0f}", "-g", f"{self.gain:g}"])
         xstartup = (
             "#!/bin/bash\nunset SESSION_MANAGER\nunset DBUS_SESSION_BUS_ADDRESS\n"
@@ -517,7 +521,7 @@ class FrequencyPlan:
     @staticmethod
     def arfcn_to_hz(arfcn: int) -> float:
         """NR-ARFCN to frequency (3GPP TS 38.104, 3 to 24.25 GHz: 15 kHz raster from 3000 MHz)."""
-        if not 600000 <= arfcn < 2016667:
+        if not 600000 <= arfcn < 2016667:  # noqa: PLR2004
             raise ValueError("only NR-ARFCN between 600000 and 2016666 (3 to 24.25 GHz) are supported")
         return 3000e6 + 15e3 * (arfcn - 600000)
 
@@ -528,14 +532,17 @@ class FrequencyPlan:
 
     @property
     def rb_hz(self) -> float:
+        """Width of an RB."""
         return 12 * self.scs_khz * 1e3
 
     @property
     def high_hz(self) -> float:
+        """Upper edge of the last RB."""
         return self.low_hz + self.n_rb * self.rb_hz
 
     @property
     def center_hz(self) -> float:
+        """Center of the carrier."""
         return (self.low_hz + self.high_hz) / 2
 
     def band_rbs(self, bands: Iterable[tuple[float, float]]) -> list[int]:
@@ -566,7 +573,8 @@ class FrequencyPlan:
     def describe(self, center_hz: float, width_hz: float) -> str:
         """Where a band falls with respect to the carrier and its SSB."""
         text = (
-            f"carrier {self.low_hz / 1e6:.2f}-{self.high_hz / 1e6:.2f} MHz ({self.n_rb} RB of {self.rb_hz / 1e3:.0f} kHz), "
+            f"carrier {self.low_hz / 1e6:.2f}-{self.high_hz / 1e6:.2f} MHz"
+            f" ({self.n_rb} RB of {self.rb_hz / 1e3:.0f} kHz), "
             f"interference {(center_hz - width_hz / 2) / 1e6:.2f}-{(center_hz + width_hz / 2) / 1e6:.2f} MHz: "
         )
         rbs = self.rbs(center_hz, width_hz)
@@ -601,7 +609,10 @@ def run_settings(run_directory: str | Path) -> dict[str, Any]:
     (``spectra.json``). A file the run does not have leaves its names out.
     """
     directory = Path(run_directory)
-    read = lambda name: json.loads((directory / name).read_text()) if (directory / name).exists() else None
+
+    def read(name: str) -> Any:
+        return json.loads((directory / name).read_text()) if (directory / name).exists() else None
+
     settings: dict[str, Any] = {}
     if (scenario := read("scenario.json")) is not None:
         settings["SCENARIO"] = scenario
@@ -632,7 +643,7 @@ DERIVED_QUERY = "derived"
 def _prometheus_points(run_directory: str | Path) -> Iterable[tuple[str, dict[str, str], float, float]]:
     """
     Points of the exported Prometheus series: (query name, metric labels, epoch, value), and the points derived from
-    the srsRAN/OCUDU metrics, of query ``derived``:
+    the srsRAN/OCUDU metrics, of query ``derived``.
 
     - ``ue_ul_goodput_mbps``/``ue_dl_goodput_mbps``: ``ue_ul_brate``/``ue_dl_brate`` (bit/s) in Mbit/s;
     - ``ue_ul_bler``/``ue_dl_bler``: ``nof_nok / (nof_ok + nof_nok)`` of the same UE and time, when it transmitted.
@@ -734,7 +745,7 @@ _OAI_RANDOM_ACCESS = re.compile(r"TC-RNTI ([0-9a-f]{4}): initiating RA procedure
 
 def gnb_ul_stats(run_directory: str | Path) -> dict[str, list[dict[str, Any]]]:
     """
-    Uplink statistics of the OAI gNB per UE, from the logs of a run (``logs/loki.jsonl``), with their time (epoch):
+    Uplink statistics of the OAI gNB per UE, from the logs of a run (``logs/loki.jsonl``), with their time (epoch).
 
     - ``ulsch``: per statistics line, RNTI, ``bler``, ``mcs``, ``nprb`` (PRBs of the last allocation), ``snr`` (PUSCH
       SNR, dB), ``rssi`` (received power on the allocation, dBFS) and ``dtx`` (PUSCH DTX so far);
@@ -778,7 +789,7 @@ def gnb_ul_stats(run_directory: str | Path) -> dict[str, list[dict[str, Any]]]:
                 )
             elif match := _OAI_UL_FAILURE.search(text):
                 rnti = match.group(1)
-                if t - failed.get(rnti, -math.inf) > 5:  # the gNB repeats it at each further DTX
+                if t - failed.get(rnti, -math.inf) > 5:  # noqa: PLR2004 - the gNB repeats it at each further DTX
                     stats["events"].append({"t": t, "kind": "ul_failure", "rnti": rnti})
                 failed[rnti] = t
             elif match := _OAI_RANDOM_ACCESS.search(text):
@@ -838,7 +849,7 @@ def section_throughput(report: dict[str, Any], windows: dict[str, tuple[float, f
     times, mbps = iperf_intervals(report)
     means = {}
     for section, (start, end) in windows.items():
-        values = [v for t, v in zip(times, mbps) if start < t <= end]
+        values = [v for t, v in zip(times, mbps, strict=True) if start < t <= end]
         if values:
             means[section] = sum(values) / len(values)
     return means
@@ -980,7 +991,7 @@ CSI_FRAME_S = 0.01  # NR radio frame
 CSI_FRAMES = 1024  # SFN range
 
 
-def csi_occasions(
+def csi_occasions(  # noqa: C901
     path: str | Path, want: int | None = None
 ) -> Iterable[tuple[float | None, tuple, dict[int, complex]]]:
     """
@@ -1006,7 +1017,7 @@ def csi_occasions(
                 offset += CSI_FRAMES
             previous = frame
             frames.append(frame + offset)
-        for (key, estimates), frame in zip(batch, frames):
+        for (key, estimates), frame in zip(batch, frames, strict=True):
             yield batch_end + 0.5 - (frames[-1] - frame) * CSI_FRAME_S, key, estimates
 
     opener = gzip.open if str(path).endswith(".gz") else open
@@ -1133,7 +1144,7 @@ def csi_rb_signal_noise(
         turn = sum((h[rb + 1] * h[rb].conjugate() for rb in h if rb + 1 in h), 0j)
         if turn:  # linear phase across the RBs (timing offset): removed
             step = turn / abs(turn)
-            h = {rb: value * step ** (-rb) for rb, value in h.items()}
+            h = {rb: value * step ** (-rb) for rb, value in h.items()}  # noqa: PLW2901
         terms = {
             rb: (abs(value) ** 2, abs(value - (h[rb - 1] + h[rb + 1]) / 2) ** 2 / 1.5)
             for rb, value in h.items()
@@ -1185,7 +1196,7 @@ def noise_signal_slope(occasions: list[tuple[int, float, float]], *, min_spread_
     slopes = []
     for antenna in sorted({a for a, _, _ in occasions}):
         points = [(10 * math.log10(p), 10 * math.log10(n)) for a, p, n in occasions if a == antenna and p > 0 and n > 0]
-        if len(points) < 20:
+        if len(points) < 20:  # noqa: PLR2004
             continue
         mean_x = sum(x for x, _ in points) / len(points)
         mean_y = sum(y for _, y in points) / len(points)
@@ -1199,7 +1210,7 @@ def noise_signal_slope(occasions: list[tuple[int, float, float]], *, min_spread_
 def csi_rb_snr(path: str | Path, rnti: str) -> tuple[list[int], list[float], int]:
     """SNR per RB (dB) of the SRS channel estimates of one UE: signal minus noise of ``csi_rb_signal_noise``."""
     rbs, signal_db, noise_db, used = csi_rb_signal_noise(path, rnti)
-    return rbs, [s - n for s, n in zip(signal_db, noise_db)], used
+    return rbs, [s - n for s, n in zip(signal_db, noise_db, strict=True)], used
 
 
 def snr_change(
@@ -1255,7 +1266,10 @@ def signal_following_noise(
     the signal (leakage of the emission) can fit as well when the signal changes by about as much on every RB, so the
     result tells how much of the rise the UE power can explain, not that it does.
     """
-    linear = lambda db: 10 ** (db / 10)
+
+    def linear(db: float) -> float:
+        return 10 ** (db / 10)
+
     pairs = [
         (linear(signal[rb]) - linear(reference_signal[rb]), linear(noise[rb]) - linear(reference_noise[rb]))
         for rb in rbs
@@ -1275,7 +1289,10 @@ def remove_signal_following(
     Noise per RB (dB) without the change of its part that follows the signal (k of ``signal_following_noise``):
     N - k (S - S_ref) in linear power, at least a hundredth of N.
     """
-    linear = lambda db: 10 ** (db / 10)
+
+    def linear(db: float) -> float:
+        return 10 ** (db / 10)
+
     return {
         rb: 10 * math.log10(max(linear(n) - k * (linear(signal[rb]) - linear(reference_signal[rb])), linear(n) / 100))
         for rb, n in noise.items()
@@ -1319,7 +1336,7 @@ def snr_fluctuation_db(baseline: dict[int, float], recovery: dict[int, float], *
     """
     rbs = sorted(set(baseline) & set(recovery))
     values = list(_smooth({rb: baseline[rb] - recovery[rb] for rb in rbs}, smooth_rbs).values())
-    if len(values) < 2:
+    if len(values) < 2:  # noqa: PLR2004
         return 0.0
     mean = sum(values) / len(values)
     return math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1))
@@ -1343,10 +1360,10 @@ def _grafana(url: str, path: str, body: dict | None = None, auth=("admin", "admi
     """Call the Grafana HTTP API (basic authentication)."""
     token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
     headers = {"Authorization": f"Basic {token}", "Content-Type": "application/json"}
-    request = urllib.request.Request(
+    request = urllib.request.Request(  # noqa: S310 - Grafana URL of the config
         url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(), headers=headers
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310
         return json.loads(response.read() or b"null")
 
 
