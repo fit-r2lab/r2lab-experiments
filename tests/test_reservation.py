@@ -29,9 +29,9 @@ def test_window_is_at_most_two_hours():
 
 def test_pos_plan():
     ours = entry(["sopnode-f3"], "turletti", "2026-12-08 11:00:00", "2026-12-08 11:40:00")
-    # ours now: kept as it is, not extended
+    # ours now: kept as it is, not extended, and given back by release
     assert reservation.pos_plan([ours], "sopnode-f3", "turletti", LOCAL_NOW, 120) == Plan(
-        "sopnode-f3", keep=True, end=datetime(2026, 12, 8, 11, 40)
+        "sopnode-f3", keep=True, end=datetime(2026, 12, 8, 11, 40), reservation_id=7
     )
     # free (ours ended, other later): reserved for the whole window
     ended = entry(["sopnode-f4"], "turletti", "2026-12-08 09:00:00", "2026-12-08 11:20:00")
@@ -52,7 +52,7 @@ def test_pos_plan():
 def test_r2lab_plan():
     ours = lease("diana_sopnode", "2026-12-08T10:00:00+00:00", "2026-12-08T11:00:00+00:00")
     assert reservation.r2lab_plan([ours], "diana_sopnode", NOW, 120) == Plan(
-        "R2Lab", keep=True, end=datetime(2026, 12, 8, 11, 0, tzinfo=UTC)
+        "R2Lab", keep=True, end=datetime(2026, 12, 8, 11, 0, tzinfo=UTC), reservation_id=1
     )
     assert reservation.r2lab_plan([], "diana_sopnode", NOW, 60) == Plan(
         "R2Lab", keep=False, end=datetime(2026, 12, 8, 11, 20, tzinfo=UTC)
@@ -137,7 +137,7 @@ def test_reserve_deletes_the_pos_entry_when_r2lab_is_refused(monkeypatch):
     assert calls[0][0] == "pos" and calls[-1] == ("delete", 21)
 
 
-def test_release_deletes_only_what_reserve_made(monkeypatch):
+def test_release_deletes_what_reserve_made_or_kept(monkeypatch):
     calls = []
     monkeypatch.setattr(ci, "_slices_pos", lambda *args: calls.append(("use", args[-1])))
     monkeypatch.setattr(
@@ -148,11 +148,16 @@ def test_release_deletes_only_what_reserve_made(monkeypatch):
     plans = [
         Plan("sopnode-f3", keep=False, end=end, reservation_id=21),
         Plan("sopnode-f4", keep=False, end=end, reservation_id=21),
-        Plan("sopnode-f1", keep=True, end=end),
-        Plan("R2Lab", keep=False, end=end, reservation_id=14400),
+        Plan("sopnode-f1", keep=True, end=end, reservation_id=7),
+        Plan("R2Lab", keep=True, end=end, reservation_id=14417),
     ]
     assert asyncio.run(reservation.release(prov(), plans)) == {}
-    assert calls == [("use", "sophia"), ("delete", ("sopnode-f3", "sopnode-f4"), 21), ("end", 14400)]
+    assert calls == [
+        ("use", "sophia"),
+        ("delete", ("sopnode-f3", "sopnode-f4"), 21),
+        ("delete", ("sopnode-f1",), 7),
+        ("end", 14417),
+    ]
     # released: nothing is deleted twice
     calls.clear()
     assert asyncio.run(reservation.release(prov(), plans)) == {}
@@ -180,6 +185,6 @@ def test_reserve_records_its_reservations(monkeypatch):
     plans, _ = run(monkeypatch, prov(("sopnode-f3", "sopnode-f4")), entries=[ours])
     assert [(plan.resource, plan.reservation_id) for plan in plans] == [
         ("sopnode-f3", 21),
-        ("sopnode-f4", None),
+        ("sopnode-f4", 7),
         ("R2Lab", 14400),
     ]

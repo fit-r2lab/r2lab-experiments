@@ -8,7 +8,8 @@ R2Lab and the sopnode servers are shared, exclusive and scarce: a reservation la
 - reserves a free resource from now for ``minutes`` (R2Lab leases and POS entries start on 10-minute steps);
 - reserves nothing when a resource is reserved by someone else within that period (``TestbedBusy``).
 
-``release`` deletes the reservations made by ``reserve`` (not those it kept), at the end of the experiment.
+``release`` deletes the reservations of the plans, those made by ``reserve`` and those it kept, at the end of the
+experiment.
 
 The deployment model keeps ``attempt_reservation: false``: the reserve role of IFRAN creates a POS entry without
 reading the calendar, and powers the whole of R2Lab off after its lease.
@@ -33,7 +34,7 @@ class Plan:
     resource: str
     keep: bool
     end: datetime
-    # POS calendar entry or R2Lab lease made by ``reserve``, None when kept or released
+    # POS calendar entry or R2Lab lease, made or kept by ``reserve``; None once released
     reservation_id: int | None = None
 
 
@@ -55,7 +56,7 @@ def pos_plan(entries: list[dict], node: str, owner: str, now: datetime, minutes:
     ]
     for entry, entry_start, entry_end in periods:
         if entry["owner"] == owner and entry_start <= now < entry_end:
-            return Plan(node, keep=True, end=entry_end)
+            return Plan(node, keep=True, end=entry_end, reservation_id=entry["id"])
     for entry, entry_start, entry_end in periods:
         if entry_start < end and entry_end > start:
             raise TestbedBusy(
@@ -73,7 +74,7 @@ def r2lab_plan(leases: list[dict], r2lab_slice: str, now: datetime, minutes: int
     ]
     for lease, t_from, t_until in periods:
         if lease["slice_name"] == r2lab_slice and t_from <= now < t_until:
-            return Plan("R2Lab", keep=True, end=t_until)
+            return Plan("R2Lab", keep=True, end=t_until, reservation_id=lease["id"])
     for lease, t_from, t_until in periods:
         if lease["slice_name"] != r2lab_slice and t_from < end and t_until > start:
             raise TestbedBusy(
@@ -109,7 +110,7 @@ async def reserve(prov: Any, owner: str, minutes: int = MAX_MINUTES, now: dateti
         plans.append(r2lab_plan(leases, r2lab.r2lab_slice, now, minutes))
     for plan in plans:
         if plan.keep:
-            print(f"{plan.resource}: reserved by us until {plan.end:%H:%M}, kept")
+            print(f"{plan.resource}: reserved by us until {plan.end:%H:%M} ({plan.reservation_id}), kept")
     # POS first (one entry for the free nodes), R2Lab last: the POS entry is deleted when R2Lab is refused
     free_nodes = [plan.resource for plan in plans if not plan.keep and plan.resource != "R2Lab"]
     entry_id = None
@@ -142,7 +143,8 @@ async def reserve(prov: Any, owner: str, minutes: int = MAX_MINUTES, now: dateti
 
 async def release(prov: Any, plans: list[Plan]) -> dict[str, Exception]:
     """
-    Delete the reservations made by ``reserve`` (``plans``), after the nodes are freed and the RUs and UEs powered off.
+    Delete the reservations of ``plans``, made or kept by ``reserve``, after the nodes are freed and the RUs and UEs
+    powered off.
 
     A running R2Lab lease ends at the start of the current 10-minute step. Returns what failed; a released plan has no
     ``reservation_id`` any more, so that a next call only tries the others again.
