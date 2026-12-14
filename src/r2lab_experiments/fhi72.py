@@ -69,6 +69,80 @@ class Fhi72NodeParams(StrictBaseModel):
         return next(vf for vf in self.vfs if vf.plane == plane)
 
 
+# Intel Xeon Platinum 8462Y+ (sopnode-f3, sopnode-f4): 5g_ansible boot_parameters_rt_f3, housekeeping CPUs 0-5,
+# 40 x 1G hugepages
+_XEON_BOOT_PARAMS = (
+    "net.ifnames=1 biosdevname=0 isolcpus=managed_irq,6-63 nohz_full=6-63 nohz=on rcu_nocbs=6-63 kthread_cpus=0-5 "
+    "irqaffinity=0-5 rcu_nocb_poll selinux=0 enforcing=0 intel_pstate=disable nosoftlockup hugepagesz=1G "
+    "hugepages=40 hugepagesz=2M hugepages=0 default_hugepagesz=1G mitigations=off intel_iommu=on "
+    "processor.max_cstate=1 idle=poll intel_idle.max_cstate=0 iommu=pt skew_tick=1 tsc=nowatchdog nmi_watchdog=0 "
+    "softlockup_panic=0 audit=0 mce=off nosmt"
+)
+# AMD EPYC 9374F (sopnode-f1, sopnode-f2): 1 socket of 32 cores without SMT, that the BIOS splits into 8 NUMA nodes
+# of 4 cores (its E810 fronthaul card on node 6). numa=off makes them one node, so that the 1G hugepages and the
+# CPUs of the gNB pod are not split between nodes. The options of the Xeon servers, with the AMD IOMMU (OAI O-RAN
+# 7.2 tutorial); amd_pstate stays on, the fhi72 cpu role sets the performance governor.
+_EPYC_BOOT_PARAMS = (
+    "net.ifnames=1 biosdevname=0 numa=off isolcpus=managed_irq,6-31 nohz_full=6-31 nohz=on rcu_nocbs=6-31 "
+    "kthread_cpus=0-5 irqaffinity=0-5 rcu_nocb_poll selinux=0 enforcing=0 nosoftlockup hugepagesz=1G hugepages=40 "
+    "hugepagesz=2M hugepages=0 default_hugepagesz=1G mitigations=off amd_iommu=on iommu=pt processor.max_cstate=1 "
+    "idle=poll skew_tick=1 tsc=nowatchdog nmi_watchdog=0 softlockup_panic=0 audit=0 mce=off"
+)
+
+
+class BenetelServer(StrictBaseModel):
+    """A sopnode server wired to the Benetel RUs (sopnode-sw5-rt): boot parameters, E810 ports, CSI data disk."""
+
+    boot_params: str
+    fronthaul_interface: str  # radio trunk of sopnode-sw5-rt (VLANs 801 and 802 of the Benetel RUs)
+    ptp_interface: str  # PTP fronthaul port of sopnode-sw5-rt (PTP and RU management network)
+    irq_pattern: str  # NIC interrupts pinned on the reserved CPUs (/proc/interrupts)
+    reserved_cpus: str = "0-5"
+    csi_storage: str | None = None  # data disk partition (under /dev) for the CSI file, None: no data disk
+
+    def node_params(
+        self, vlan: int, u_mac: str = "00:11:22:33:44:66", c_mac: str = "00:11:22:33:44:67"
+    ) -> Fhi72NodeParams:
+        """O-RAN 7.2 settings of this server with the VFs of a RU on ``vlan`` (DU MAC addresses loaded in the RU)."""
+        return Fhi72NodeParams(
+            fronthaul_interface=self.fronthaul_interface,
+            vfs=[
+                Fhi72VF(resource_name="ruvfiou", plane="U", mac=u_mac, vlan=vlan),
+                Fhi72VF(resource_name="ruvfioc", plane="C", mac=c_mac, vlan=vlan),
+            ],
+            reserved_cpus=self.reserved_cpus,
+            irq_pattern=self.irq_pattern,
+            ptp=Fhi72PTPParams(interface=self.ptp_interface),
+        )
+
+
+_EPYC_PORTS = {"fronthaul_interface": "ens2f1np1", "ptp_interface": "ens2f0np0", "irq_pattern": "ice-|ens2f[01]np[01]"}
+_XEON_IRQS = "ice-|ens15f[0-3]np[0-3]"
+# Servers that can drive a Benetel RU (ports from LLDP, December 2026), and the VLAN of each RU
+BENETEL_SERVERS = {
+    "sopnode-f1": BenetelServer(  # sw5-rt Ethernet1/38 (trunk), Ethernet1/27 (PTP)
+        boot_params=_EPYC_BOOT_PARAMS, csi_storage="sda1", **_EPYC_PORTS
+    ),
+    "sopnode-f2": BenetelServer(  # sw5-rt Ethernet1/34 (trunk), Ethernet1/28 (PTP)
+        boot_params=_EPYC_BOOT_PARAMS, csi_storage="sda1", **_EPYC_PORTS
+    ),
+    "sopnode-f3": BenetelServer(
+        boot_params=_XEON_BOOT_PARAMS,
+        fronthaul_interface="ens15f1np1",
+        ptp_interface="ens15f2np2",
+        irq_pattern=_XEON_IRQS,
+        csi_storage="sdb2",
+    ),
+    "sopnode-f4": BenetelServer(  # sw5-rt Ethernet1/37 (trunk), Ethernet1/26 (PTP)
+        boot_params=_XEON_BOOT_PARAMS,
+        fronthaul_interface="ens15f2np2",
+        ptp_interface="ens15f3np3",
+        irq_pattern=_XEON_IRQS,
+    ),
+}
+BENETEL_VLANS = {"benetel1": 801, "benetel2": 802}
+
+
 class BenetelRUParams(StrictBaseModel):
     """Benetel RAN550 settings combined with the metamodel radio configuration."""
 
