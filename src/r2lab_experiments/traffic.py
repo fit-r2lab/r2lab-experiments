@@ -146,10 +146,13 @@ def udp_summary(output_directory: Path) -> str:
             report = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(report, dict) or report.get("start", {}).get("test_start", {}).get("protocol") != "UDP":
+        # other JSON files of the run (choices, timeline, metadata...) are skipped, whatever their structure
+        start = report.get("start") if isinstance(report, dict) else None
+        test_start = start.get("test_start") if isinstance(start, dict) else None
+        if not isinstance(test_start, dict) or test_start.get("protocol") != "UDP":
             continue
         received = udp_received(report)
-        target = report["start"]["test_start"].get("target_bitrate", 0) / 1e6
+        target = test_start.get("target_bitrate", 0) / 1e6
         if received is None:
             lines.append(f"{path.stem}  target {target:.0f} Mbps  no result ({report.get('error', 'no receiver')})")
             continue

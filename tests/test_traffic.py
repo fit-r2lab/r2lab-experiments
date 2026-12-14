@@ -144,6 +144,9 @@ def test_udp_summary(tmp_path):
     (tmp_path / "ue1_downlink_udp.json").write_text(json.dumps(UDP_REPORT))
     (tmp_path / "ue1_downlink.json").write_text(json.dumps({"start": {"test_start": {"protocol": "TCP"}}}))
     (tmp_path / "scenario.json").write_text("[]")
+    # other files of a run: a "start" that is a time, a test_start that is not a dict
+    (tmp_path / "timeline_summary.json").write_text(json.dumps({"start": 1797261963.2, "end": 1797262040.9}))
+    (tmp_path / "odd.json").write_text(json.dumps({"start": {"test_start": 3}}))
     assert traffic.udp_summary(tmp_path) == (
         "ue1_downlink_udp  target 200 Mbps  received   199.5 Mbps  lost 40/4000 (1.00 %)  jitter 0.07 ms"
     )
