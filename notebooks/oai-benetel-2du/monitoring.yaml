@@ -6,7 +6,7 @@ metrics:
   ran:
     ran_kpis: false
     csi:
-      components: [du01]
+      components: [du01, du02]
       srs_period_ms: 40
       granularity: rb
       subcarrier_sampling: 1
