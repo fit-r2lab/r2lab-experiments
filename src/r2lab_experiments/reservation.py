@@ -6,7 +6,8 @@ R2Lab and the sopnode servers are shared, exclusive and scarce: a reservation la
 
 - keeps a resource reserved by us now as it is (not extended): the notebook goes on until that reservation ends;
 - reserves a free resource from now for ``minutes`` (R2Lab leases and POS entries start on 10-minute steps);
-- reserves nothing when a resource is reserved by someone else within that period (``TestbedBusy``).
+- reserves nothing when a resource is reserved by someone else, or by us from later, within that period
+  (``TestbedBusy``).
 
 ``release`` deletes the reservations of the plans, those made by ``reserve`` and those it kept, at the end of the
 experiment.
@@ -76,10 +77,12 @@ def r2lab_plan(leases: list[dict], r2lab_slice: str, now: datetime, minutes: int
         if lease["slice_name"] == r2lab_slice and t_from <= now < t_until:
             return Plan("R2Lab", keep=True, end=t_until, reservation_id=lease["id"])
     for lease, t_from, t_until in periods:
-        if lease["slice_name"] != r2lab_slice and t_from < end and t_until > start:
+        if t_from < end and t_until > start:
+            # Our own lease starting later in the period: R2Lab refuses an overlapping lease (409)
+            hint = ": run again once it has started" if lease["slice_name"] == r2lab_slice else ""
             raise TestbedBusy(
                 f"R2Lab leased to {lease['slice_name']} from {t_from:%H:%M} to {t_until:%H:%M} UTC"
-                f" (lease {lease['id']})"
+                f" (lease {lease['id']}){hint}"
             )
     return Plan("R2Lab", keep=False, end=end)
 

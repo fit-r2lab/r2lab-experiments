@@ -60,6 +60,9 @@ def test_r2lab_plan():
     other = lease("alice", "2026-12-08T11:00:00+00:00", "2026-12-08T12:00:00+00:00")
     with pytest.raises(ci.TestbedBusy, match="R2Lab leased to alice from 11:00 to 12:00 UTC"):
         reservation.r2lab_plan([other], "diana_sopnode", NOW, 120)
+    later = lease("diana_sopnode", "2026-12-08T11:00:00+00:00", "2026-12-08T12:00:00+00:00")
+    with pytest.raises(ci.TestbedBusy, match=r"leased to diana_sopnode from 11:00 to 12:00 UTC \(lease 1\): run again"):
+        reservation.r2lab_plan([later], "diana_sopnode", NOW, 120)
 
 
 def prov(nodes=("sopnode-f3",), r2lab=True):
