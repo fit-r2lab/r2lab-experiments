@@ -1,10 +1,14 @@
-{# The upstream OAI configuration, unchanged unless CSI logging is on (CSI_LOGGING_ENABLED=1, set by configure_csi). #}
-{# The CSI logger needs periodic SRS (and CSI-RS), which the upstream template does not expose: the two lines are #}
-{# inserted as text after the single gNBs[0] min_rxtxtime line (a YAML round trip would rewrite values such as #}
-{# mcc 001 or gNB_ID 0x1). An unexpected configuration fails the prepare step instead of logging no CSI. #}
+{# The upstream OAI configuration, with two changes. #}
+{# 1. CSI logging (CSI_LOGGING_ENABLED=1, set by configure_csi): the logger needs periodic SRS (and CSI-RS), which the #}
+{# upstream template does not expose: the two lines are inserted as text after the single gNBs[0] min_rxtxtime line #}
+{# (a YAML round trip would rewrite values such as mcc 001 or gNB_ID 0x1). An unexpected configuration fails the #}
+{# prepare step instead of logging no CSI. #}
+{# 2. RF simulator: IFRAN models advanced_config.rfsimulator as a mapping and renders it as such, but OAI crashes #}
+{# (segmentation fault in rfsimulator_readconfig) unless the rfsimulator section is a list, one element per RU: #}
+{# a rendered mapping becomes a list of one element, as text too. #}
+{% set config %}{% include 'ran/oai/oai-' ~ component.type ~ '/config.yaml.j2' %}{% endset %}
 {% set csi_env = component.extra_env_vars or {} %}
 {% if csi_env.get('CSI_LOGGING_ENABLED') | string == '1' %}
-{% set config %}{% include 'ran/oai/oai-' ~ component.type ~ '/config.yaml.j2' %}{% endset %}
 {# Already set by the upstream template from advanced_config: kept when periodic. #}
 {% if not (config is search('(?m)^    do_SRS: periodic$') and config is search('(?m)^    do_CSIRS: 1$')) %}
 {% if config is search('(?m)^ +do_(SRS|CSIRS):') or config is not search('(?m)^    min_rxtxtime: ') %}
@@ -13,7 +17,26 @@
 {% endif %}
 {% set config = config | regex_replace('^(    min_rxtxtime: [^\n]*)$', '\\1\n    do_SRS: periodic\n    do_CSIRS: 1', multiline=True) %}
 {% endif %}
-{{ config }}
-{% else %}
-{% include 'ran/oai/oai-' ~ component.type ~ '/config.yaml.j2' %}
 {% endif %}
+{% set rf = namespace(lines=[], inside=false, first=false) %}
+{% for line in config.split('\n') %}
+{% if line == 'rfsimulator:' %}
+{% set rf.inside, rf.first = true, true %}
+{% set rf.lines = rf.lines + [line] %}
+{% elif rf.inside and line.startswith('  ') %}
+{% if rf.first and line.startswith('  - ') %}
+{# already a list (upstream default): unchanged #}
+{% set rf.inside = false %}
+{% set rf.lines = rf.lines + [line] %}
+{% elif rf.first %}
+{% set rf.first = false %}
+{% set rf.lines = rf.lines + ['  - ' ~ line[2:]] %}
+{% else %}
+{% set rf.lines = rf.lines + ['  ' ~ line] %}
+{% endif %}
+{% else %}
+{% set rf.inside = false %}
+{% set rf.lines = rf.lines + [line] %}
+{% endif %}
+{% endfor %}
+{{ rf.lines | join('\n') }}

@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import jinja2
 import pytest
 import yaml
 
@@ -142,8 +143,8 @@ def test_churn_cycle():
 
 def test_rfsim_channel():
     config = emulation.rfsim_channel(3)
-    assert config["rfsimulator"][0]["options"] == ["chanmod"]
-    assert config["rfsimulator"][0]["serveraddr"] == "server"
+    assert config["rfsimulator"]["options"] == ["chanmod"]
+    assert config["rfsimulator"]["serveraddr"] == "server"
     models = config["channelmod"]["modellist_rfsimu_1"]
     assert config["channelmod"]["modellist"] == "modellist_rfsimu_1"
     assert [model["model_name"] for model in models] == [
@@ -257,3 +258,49 @@ def test_remove_network_goes_on_after_a_failure(monkeypatch):
             "quiet": True,
         }
     ]
+
+
+def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None):
+    # Upstream IFRAN template stub: the rfsimulator and channelmod sections as IFRAN renders them
+    upstream = tmp_path / "ran" / "oai" / "oai-gnb"
+    upstream.mkdir(parents=True)
+    (upstream / "config.yaml.j2").write_text(
+        "gNBs:\n  -\n    min_rxtxtime: 6\n"
+        "rfsimulator:\n{% if component.advanced_config.rfsimulator %}\n"
+        "{{ component.advanced_config.rfsimulator | to_nice_yaml(indent=2) | indent(2, True) }}\n"
+        "{% else %}\n  - serveraddr: server\n    serverport: 4043\n{% endif %}\n"
+        "{% if component.advanced_config.channelmod %}\nchannelmod:\n"
+        "{{ component.advanced_config.channelmod | to_nice_yaml(indent=2) | indent(2, True) }}\n{% endif %}\n"
+        "log_config:\n  global_log_level: info\n"
+    )
+    filters = pytest.importorskip("ansible.plugins.filter.core").FilterModule().filters()
+    tests = pytest.importorskip("ansible.plugins.test.core").TestModule().tests()
+    assets = Path(emulation.__file__).parent / "assets"
+    environment = jinja2.Environment(  # noqa: S701 - YAML, as Ansible renders it
+        loader=jinja2.FileSystemLoader([str(assets), str(tmp_path)]), trim_blocks=True, undefined=jinja2.StrictUndefined
+    )
+    environment.filters.update(filters)
+    environment.tests.update(tests)
+    component = {"type": "gnb", "advanced_config": advanced_config, "extra_env_vars": extra_env_vars or {}}
+    return yaml.safe_load(environment.get_template("ran/oai/config.yaml.j2").render(component=component))
+
+
+def test_oai_config_renders_rfsimulator_as_a_list(tmp_path):
+    channel = emulation.rfsim_channel(2)
+    config = _render_oai_config(tmp_path, channel)
+    assert config["rfsimulator"] == [channel["rfsimulator"]]
+    assert config["channelmod"] == channel["channelmod"]
+    assert "do_SRS" not in config["gNBs"][0]
+
+
+def test_oai_config_keeps_the_default_rfsimulator_list(tmp_path):
+    config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None})
+    assert config["rfsimulator"] == [{"serveraddr": "server", "serverport": 4043}]
+
+
+def test_oai_config_with_csi_and_rfsimulator(tmp_path):
+    channel = emulation.rfsim_channel(1)
+    config = _render_oai_config(tmp_path, channel, {"CSI_LOGGING_ENABLED": "1"})
+    assert config["gNBs"][0]["do_SRS"] == "periodic"
+    assert config["gNBs"][0]["do_CSIRS"] == 1
+    assert config["rfsimulator"] == [channel["rfsimulator"]]
