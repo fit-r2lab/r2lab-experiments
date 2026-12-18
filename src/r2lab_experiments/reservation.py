@@ -26,6 +26,8 @@ from r2lab_experiments import ci
 from r2lab_experiments.ci import POS_DATE, TestbedBusy
 
 MAX_MINUTES = 120
+# R2Lab leases are in UTC, POS calendar entries in local time: both are printed in local time
+LOCAL_TIMEZONE = ZoneInfo("Europe/Paris")
 
 
 @dataclass
@@ -37,6 +39,18 @@ class Plan:
     end: datetime
     # POS calendar entry or R2Lab lease, made or kept by ``reserve``; None once released
     reservation_id: int | None = None
+
+
+def _clock(value: datetime | str | None) -> str:
+    """Local time (HH:MM) of a UTC time of R2Lab or a local time of POS; other values as they are."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    if isinstance(value, datetime):
+        return f"{value.astimezone(LOCAL_TIMEZONE) if value.tzinfo else value:%H:%M}"
+    return str(value)
 
 
 def _window(now: datetime, minutes: int) -> tuple[datetime, datetime]:
@@ -81,7 +95,7 @@ def r2lab_plan(leases: list[dict], r2lab_slice: str, now: datetime, minutes: int
             # Our own lease starting later in the period: R2Lab refuses an overlapping lease (409)
             hint = ": run again once it has started" if lease["slice_name"] == r2lab_slice else ""
             raise TestbedBusy(
-                f"R2Lab leased to {lease['slice_name']} from {t_from:%H:%M} to {t_until:%H:%M} UTC"
+                f"R2Lab leased to {lease['slice_name']} from {_clock(t_from)} to {_clock(t_until)}"
                 f" (lease {lease['id']}){hint}"
             )
     return Plan("R2Lab", keep=False, end=end)
@@ -115,7 +129,7 @@ async def reserve(  # noqa: C901
         plans.append(r2lab_plan(leases, r2lab.r2lab_slice, now, minutes))
     for plan in plans:
         if plan.keep:
-            print(f"{plan.resource}: reserved by us until {plan.end:%H:%M} ({plan.reservation_id}), kept")
+            print(f"{plan.resource}: reserved by us until {_clock(plan.end)} ({plan.reservation_id}), kept")
     # POS first (one entry for the free nodes), R2Lab last: the POS entry is deleted when R2Lab is refused
     free_nodes = [plan.resource for plan in plans if not plan.keep and plan.resource != "R2Lab"]
     entry_id = None
@@ -136,7 +150,7 @@ async def reserve(  # noqa: C901
                 "t_until": end.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
             lease_id = await asyncio.to_thread(ci.create_r2lab_lease, api, token, body)
-            print(f"R2Lab: lease {lease_id} of {r2lab.r2lab_slice} from {start:%H:%M} to {end:%H:%M} UTC")
+            print(f"R2Lab: lease {lease_id} of {r2lab.r2lab_slice} from {_clock(start)} to {_clock(end)}")
             plans[-1].reservation_id = lease_id
     except BaseException:
         if entry_id is not None:
@@ -177,7 +191,7 @@ async def release(prov: Any, plans: list[Plan]) -> dict[str, Exception]:
                 t_until = await asyncio.to_thread(
                     ci.delete_r2lab_lease, model.provisioners["r2lab"].params, plan.reservation_id
                 )
-                print(f"R2Lab: lease {plan.reservation_id} ended at {t_until}")
+                print(f"R2Lab: lease {plan.reservation_id} ended at {_clock(t_until)}")
                 plan.reservation_id = None
             except Exception as exc:  # noqa: BLE001 - report it
                 failed[f"R2Lab lease {plan.reservation_id}"] = exc

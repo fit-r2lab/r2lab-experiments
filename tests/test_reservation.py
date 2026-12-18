@@ -58,10 +58,10 @@ def test_r2lab_plan():
         "R2Lab", keep=False, end=datetime(2026, 12, 8, 11, 20, tzinfo=UTC)
     )
     other = lease("alice", "2026-12-08T11:00:00+00:00", "2026-12-08T12:00:00+00:00")
-    with pytest.raises(ci.TestbedBusy, match="R2Lab leased to alice from 11:00 to 12:00 UTC"):
+    with pytest.raises(ci.TestbedBusy, match="R2Lab leased to alice from 12:00 to 13:00 \\("):
         reservation.r2lab_plan([other], "diana_sopnode", NOW, 120)
     later = lease("diana_sopnode", "2026-12-08T11:00:00+00:00", "2026-12-08T12:00:00+00:00")
-    with pytest.raises(ci.TestbedBusy, match=r"leased to diana_sopnode from 11:00 to 12:00 UTC \(lease 1\): run again"):
+    with pytest.raises(ci.TestbedBusy, match=r"leased to diana_sopnode from 12:00 to 13:00 \(lease 1\): run again"):
         reservation.r2lab_plan([later], "diana_sopnode", NOW, 120)
 
 
@@ -191,3 +191,11 @@ def test_reserve_records_its_reservations(monkeypatch):
         ("sopnode-f4", 7),
         ("R2Lab", 14400),
     ]
+
+
+def test_clock_prints_local_times():
+    # R2Lab: UTC (Paris is UTC+1 in December, UTC+2 in July); POS: local time already
+    assert reservation._clock(datetime(2026, 12, 18, 18, 20, tzinfo=UTC)) == "19:20"
+    assert reservation._clock("2026-07-01T18:20:00Z") == "20:20"
+    assert reservation._clock(datetime(2026, 12, 18, 19, 20)) == "19:20"
+    assert reservation._clock("T") == "T"
