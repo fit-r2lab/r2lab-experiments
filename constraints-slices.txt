@@ -1,0 +1,11 @@
+# SLICES CLI versions that work together, for pip install -c (2026-12-18): slices-cli-pos 2.5.56, the latest, requires
+# slices-clientlib-core 5.6.0, while slices-cli 2026.2.0 requires 7.0.3. Raise these versions once a slices-cli-pos
+# release accepts slices-clientlib-core 7.
+slices-cli==2026.1.4
+slices-cli-core==1.2.6
+slices-cli-bi==2.2.1
+slices-cli-ai==1.1.0
+slices-cli-pos==2.5.56
+slices-clientlib-core==5.6.0
+slices-clientlib-bi==6.1.1
+slices-clientlib-aiis==1.0.0
