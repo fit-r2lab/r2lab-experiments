@@ -8,16 +8,22 @@
   delegate_to: localhost
   become: false
 
+# Changed only when the file differs, so that the RU reboots only for a new configuration (raw: no Python on the RU)
 - name: Install the rendered RU configuration
   ansible.builtin.raw: |
-    cat > /etc/ru_config.cfg <<'EOF'
+    cat > /etc/ru_config.cfg.new <<'EOF'
     {{ lookup('ansible.builtin.file', '/tmp/ru_config-' ~ inventory_hostname ~ '.cfg') }}
     EOF
+    if [ -f /etc/ru_config.cfg ] && [ "$(cat /etc/ru_config.cfg.new)" = "$(cat /etc/ru_config.cfg)" ]; then
+      rm -f /etc/ru_config.cfg.new
+    else
+      mv /etc/ru_config.cfg.new /etc/ru_config.cfg && echo RU_CONFIG_UPDATED
+    fi
     chown root:root /etc/ru_config.cfg
     chmod 0644 /etc/ru_config.cfg
   become: true
   register: ru_config_file
-  changed_when: true
+  changed_when: "'RU_CONFIG_UPDATED' in ru_config_file.stdout"
 
 - name: Save the configuration for post-reboot verification
   ansible.builtin.set_fact:
