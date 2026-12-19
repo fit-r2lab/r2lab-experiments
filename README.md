@@ -16,6 +16,7 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-aw2s-2du` | OAI CU-CP, CU-UP, 2 DUs | AW2S Jaguar, Panther | F1, du01 ↔ du02: fails, the AW2S RUs cannot be synchronized |
 | `notebooks/oai-benetel` | OAI gNB, O-RAN 7.2 | Benetel RAN550 (benetel1) | – |
 | `notebooks/oai-benetel-2du` | OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 ↔ du02 |
+| `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
 | `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |

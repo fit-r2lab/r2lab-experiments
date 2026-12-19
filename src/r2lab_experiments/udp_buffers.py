@@ -3,11 +3,12 @@ UDP receive buffers of the VMs of a deployment.
 
 The GTP-U sockets of the UPF and of the CU-UP (OAI sets only their send buffer, srsRAN/OCUDU neither) receive the
 user plane with the default receive buffer of the node, ``net.core.rmem_default``: usually 208 KiB, too small for the
-bursts of a downlink TCP flow. On 2026-12-13 (``oai-benetel-idle``, CU-UP on a VM), every TCP retransmission of an iperf
-test was a GTP-U packet dropped by the full receive buffer of the CU-UP (``Udp.RcvbufErrors``), and 128 MiB raised the
-downlink from 46 to 138 Mbit/s. The sopnode servers already have 128 MiB (``fhi72`` playbook, sysctl-fhi72.conf), the
-VMs of BI do not: ``raise_udp_receive_buffers`` sets the same value on them, before the core and the RAN create their
-sockets. The VMs are destroyed at the end of the experiment: no need to keep the value after a reboot.
+bursts of a downlink TCP flow. On 2026-12-13 (``oai-benetel-debug-perf``, CU-UP on a VM), every TCP retransmission of
+an iperf test was a GTP-U packet dropped by the full receive buffer of the CU-UP (``Udp.RcvbufErrors``), and 128 MiB
+raised the downlink from 46 to 138 Mbit/s. The sopnode servers already have 128 MiB (``fhi72`` playbook,
+sysctl-fhi72.conf), the VMs of BI do not: ``raise_udp_receive_buffers`` sets the same value on them, before the core and
+the RAN create their sockets. The VMs are destroyed at the end of the experiment: no need to keep the value after a
+reboot.
 """
 
 from typing import Any
