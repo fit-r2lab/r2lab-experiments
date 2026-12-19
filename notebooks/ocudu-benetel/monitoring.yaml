@@ -1,4 +1,4 @@
-# Monitoring runs on the VM node11: the CPUs of the RAN node sopnode-f3 are isolated for the gNB.
+# Monitoring runs on the VM node11: the CPUs of the RAN node (RAN_NODE) are isolated for the gNB.
 namespace: monitoring
 node_name: node11
 metrics:
