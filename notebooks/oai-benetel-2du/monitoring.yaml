@@ -1,4 +1,4 @@
-# Monitoring runs on the VM node11: the CPUs of the RAN nodes sopnode-f3 and sopnode-f4 are isolated for the DUs.
+# Monitoring runs on the VM node11: the CPUs of the DU servers (DU_NODES) are isolated for the DUs.
 namespace: monitoring
 kubeconfig: /etc/kubernetes/admin.conf
 node_name: node11
