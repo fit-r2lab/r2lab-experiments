@@ -309,12 +309,21 @@ async def provision_testbed(prov: Any) -> None:
     await prov.provision(resources=[*model.rus, *model.ues])
 
 
+# Run on a POS server before it is freed: freeing it neither reboots it nor stops its pods, and a DU left running keeps
+# sending to its RU, which then rejects or delays the fronthaul of the next run (2026-12-21: the OAI DUs of the CI run
+# of the 20th still running on sopnode-f3 and sopnode-f4). The kubelet first, or it would restart the containers.
+STOP_PODS = (
+    "systemctl stop kubelet && ctr -n k8s.io tasks ls | awk '$3 == \"RUNNING\" {print $1}'"
+    " | xargs -r -n1 ctr -n k8s.io tasks kill -s SIGKILL"
+)
+
+
 async def release(prov: Any, vm_nodes: list[str]) -> dict[str, Exception]:
     """
-    Power off the RUs and UEs, free the POS servers and destroy the VMs of ``prov``. Returns what failed.
+    Power off the RUs and UEs, stop the pods of the POS servers and free them, destroy the VMs of ``prov``.
 
-    Everything is attempted, even after a failure. POS servers and VMs one at a time: destroyed in parallel, the
-    "slices project use" calls of IFRAN race on the cache of the slices CLI (~/.slices/cache).
+    Returns what failed. Everything is attempted, even after a failure. POS servers and VMs one at a time: destroyed
+    in parallel, the "slices project use" calls of IFRAN race on the cache of the slices CLI (~/.slices/cache).
     """
     failed: dict[str, Exception] = {}
     for kind, power_off in (("RUs", prov.unprovision_rus), ("UEs", prov.unprovision_ues)):
@@ -327,6 +336,11 @@ async def release(prov: Any, vm_nodes: list[str]) -> dict[str, Exception]:
     for name in [*pos, *vm_nodes]:
         if not nodes[name].is_provisioned:
             continue
+        if name in pos:
+            try:
+                await prov.run_node_command(command=["sh", "-c", STOP_PODS], nodes=[name], become=True, quiet=True)
+            except Exception as exc:  # noqa: BLE001 - free the server anyway, and report it
+                failed[f"{name} pods"] = exc
         try:
             await prov.unprovision_nodes(nodes=[name], quiet=True)
         except Exception as exc:  # noqa: BLE001 - report every node

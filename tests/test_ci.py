@@ -263,15 +263,45 @@ def test_release_attempts_everything_and_reports_failures():
         if nodes[0] == "node1":
             raise RuntimeError("slices error")
 
+    async def run_node_command(command, nodes, **kwargs):
+        calls.append(f"stop {nodes[0]}")
+        assert command == ["sh", "-c", ci.STOP_PODS] and kwargs["become"]
+
     prov = SimpleNamespace(
         unprovision_rus=unprovision_rus,
         unprovision_ues=unprovision_ues,
         unprovision_nodes=unprovision_nodes,
+        run_node_command=run_node_command,
         deployment_model=SimpleNamespace(nodes=nodes),
     )
     failed = asyncio.run(ci.release(prov, ["node1", "node2"]))
-    assert calls == ["rus", "ues", "sopnode-f3", "node1", "node2"]
+    # the pods of a POS server are stopped before it is freed, the VMs need nothing
+    assert calls == ["rus", "ues", "stop sopnode-f3", "sopnode-f3", "node1", "node2"]
     assert set(failed) == {"RUs", "node1"}
+
+
+def test_release_frees_a_server_whose_pods_could_not_be_stopped():
+    calls = []
+    nodes = {"sopnode-f3": SimpleNamespace(provisioner="pos", is_provisioned=True)}
+
+    async def nothing(**kwargs):
+        pass
+
+    async def unprovision_nodes(nodes, **kwargs):
+        calls.append(nodes[0])
+
+    async def run_node_command(command, nodes, **kwargs):
+        raise RuntimeError("unreachable")
+
+    prov = SimpleNamespace(
+        unprovision_rus=nothing,
+        unprovision_ues=nothing,
+        unprovision_nodes=unprovision_nodes,
+        run_node_command=run_node_command,
+        deployment_model=SimpleNamespace(nodes=nodes),
+    )
+    assert set(asyncio.run(ci.release(prov, []))) == {"sopnode-f3 pods"}
+    assert calls == ["sopnode-f3"]
 
 
 def test_release_saved_without_models_releases_nothing(tmp_path):
