@@ -11,6 +11,11 @@ With ``omit`` or ``udp_bitrate``, ``iperf_client`` runs the command of NADOR's c
 does not pass: ``--omit`` leaves out the first seconds of the test (the link adaptation of the gNB starts from a low
 MCS after a pause: OAI raises it by one step per 100 ms at most), ``-u -b`` sends UDP at a set bitrate, whose
 report counts the lost datagrams (``udp_received``, ``udp_summary``).
+
+``iperf_serve`` starts the server as NADOR's ``Iperf.serve`` does, or, with ``idle_timeout=False``, without its
+``--idle-timeout`` option, which the iperf3 of Ubuntu 22.04 rejects (2026-12-21, on pc01: "unrecognized option
+'--idle-timeout'"). Such a server waits for its client without limit: a server left on the port by a test whose
+client never connected is stopped first.
 """
 
 import asyncio
@@ -75,6 +80,22 @@ async def _signal(iperf: Any, client: str, signal: str, port: int) -> None:
     # Iperf._run (NADOR 1.1.1) runs an argument list on the UE, over SSH or in its container
     with suppress(RuntimeError):  # pkill exits 1 when iperf3 has already exited
         await iperf._run(["pkill", f"-{signal}", "-f", _report_pattern(port)], [client])
+
+
+async def iperf_serve(iperf: Any, port: int, *, idle_timeout: bool = True) -> None:
+    """``iperf.serve(port)``; with ``idle_timeout=False``, the same one-shot server without ``--idle-timeout``."""
+    if idle_timeout:
+        await iperf.serve(port)
+        return
+    from ifran.utils.ansible import run_ansible_command
+
+    args = {"hosts": iperf.server, "inventory": iperf._inventory, "runner_path": iperf._runner, "quiet": True}
+    # pkill exits 1 when no server is left on the port: not an error, and not worth the retries
+    with suppress(RuntimeError):
+        await run_ansible_command(command=["pkill", "-f", f"iperf3 -s .*-p {port} "], retries=1, **args)
+    await run_ansible_command(
+        command=["iperf3", "-s", "-D", "-1", "-B", iperf.server_ip, "-p", str(port), "-J"], **args
+    )
 
 
 async def iperf_client(
