@@ -133,22 +133,34 @@ def default_source_address(route: str) -> str:
     return match.group(1)
 
 
-async def power_b210_node(slice_name: str, node: str, *, on: bool) -> str:
+async def _rhubarbe(slice_name: str, command: str) -> str:
+    """Output of a rhubarbe command on the R2Lab gateway, whatever its exit code."""
+    try:
+        return await _run(gateway_command(slice_name, command), 120)
+    except RuntimeError as exc:
+        return str(exc).split("\n", 1)[-1]
+
+
+async def power_b210_node(slice_name: str, node: str, *, on: bool, checks: int = 6, period: float = 5) -> str:
     """
-    Power a miniPC or its B210 (``usrp01``...) on or off (``rhubarbe pdu``, through the R2Lab gateway). As for the N3xx
-    (``interference.power_n3xx``), the state that rhubarbe prints tells the outcome, not its exit code: it exits with
-    code 1 on a node already in that state (2026-12-21: ``relay-01@outlet-1 (pc01) already OFF``).
+    Power a miniPC or its B210 (``usrp01``...) on or off (``rhubarbe pdu``, through the R2Lab gateway), then check its
+    state with ``rhubarbe pdu status`` (``relay-01@outlet-3 (usrp01): ON``), up to ``checks`` times ``period`` seconds
+    apart. The exit code and the output of the power command tell nothing: on 2026-12-21, ``rhubarbe pdu off usrp01``
+    exited with code 1 and printed nothing, ``rhubarbe pdu off pc01`` on pc01 already off exited with code 1 and
+    printed ``relay-01@outlet-1 (pc01) already OFF``. Raises when the state is not reached.
     """
     if node not in (*B210_NODES, *B210_USRPS.values()):
         raise ValueError(f"node must be one of {[*B210_NODES, *B210_USRPS.values()]}")
     state = "ON" if on else "OFF"
-    try:
-        return await _run(gateway_command(slice_name, f"rhubarbe pdu {state.lower()} {node}"), 120)
-    except RuntimeError as exc:
-        # "(pc01): OFF" as for the N3xx, or "(pc01) already OFF"
-        if re.search(rf"\({node}\):? (already )?{state}\b", str(exc)):
-            return str(exc).split("\n", 1)[-1]
-        raise
+    output = await _rhubarbe(slice_name, f"rhubarbe pdu {state.lower()} {node}")
+    status = ""
+    for check in range(checks):
+        if check:
+            await asyncio.sleep(period)
+        status = await _rhubarbe(slice_name, f"rhubarbe pdu status {node}")
+        if re.search(rf"\({node}\): {state}\b", status):
+            return output + status
+    raise RuntimeError(f"{node}: not {state} after rhubarbe pdu {state.lower()}\n{output}{status}")
 
 
 async def wait_ssh(slice_name: str, node: str, *, user: str = "root", timeout: float = 600, period: float = 15) -> str:

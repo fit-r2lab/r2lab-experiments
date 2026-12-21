@@ -18,7 +18,6 @@ NODE_ROUTE = "1.1.1.1 via 192.168.3.100 dev eth0 src 192.168.3.71 uid 0\n    cac
 VM_ROUTE = "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.12 uid 0\n    cache\n"
 PING_OK = "3 packets transmitted, 3 received, 0% packet loss, time 2003ms\n"
 PING_LOST = "3 packets transmitted, 0 received, 100% packet loss, time 2040ms\n"
-OFF = "Doing a soft TURN OFF on device pc01\npdu1 chain-0@outlet-3 (pc01): OFF\n"
 
 
 def test_usb_devices_address_and_ssh():
@@ -37,15 +36,30 @@ NO_B210 = "0e8d:0608 480 Wireless_Device\n1d6b:0002 480 xHCI Host Controller\n"
 WESTBRIDGE = "2500:0020 480 WestBridge\n" + NO_B210
 
 
+def fake_pdu(states, command):
+    """
+    The rhubarbe pdu commands as seen on 2026-12-21: a power command exits with code 1, printing nothing (usrp01 on) or
+    "already OFF" (pc01 off); status prints "relay-01@outlet-3 (usrp01): ON".
+    """
+    action, device = command.split()[2:]
+    if action == "status":
+        return f"relay-01@outlet-3 ({device}): {states.get(device, 'OFF')}\n"
+    state = action.upper()
+    already = f"relay-01@outlet-1 ({device}) already {state}\n" if states.get(device, "OFF") == state else ""
+    states[device] = state
+    raise RuntimeError(f"exit code 1: {command}\n{already}")
+
+
 def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=(USB,), leftover="clean", ssh_failures=0):
     """``usb``: what the USB bus shows at each look, the last one repeated."""
     calls = []
+    states = {"usrp01": "ON", "pc01": "OFF"}  # as found on 2026-12-21
 
     async def run(args, timeout):
         command = args[-1]
         calls.append(command)
-        if command == "rhubarbe pdu off pc01":
-            raise RuntimeError(f"exit code 1: {command}\n{OFF}")
+        if command.startswith("rhubarbe pdu"):
+            return fake_pdu(states, command)
         if command == "uptime" and calls.count("uptime") <= ssh_failures:
             raise RuntimeError("exit code 255: ssh: connect to host pc01 port 22: No route to host")
         if command == b210.USB_DEVICES:
@@ -66,15 +80,19 @@ def test_prepare_b210_node(monkeypatch):
     found = asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     assert found["cpu"].endswith("Ryzen 9 6900HX with Radeon Graphics")
     assert found["b210"] == {"id": "2500:0020", "speed": "480", "name": "WestBridge"} and found["kubernetes_leftover"]
-    # both outlets off (the miniPC one exits 1), the miniPC on until SSH answers, then the B210 on and waited for
-    assert calls[:7] == [
+    # both outlets off, the miniPC on until SSH answers, then the B210 on and waited for; each state checked
+    assert calls[:11] == [
         "rhubarbe pdu off usrp01",
+        "rhubarbe pdu status usrp01",
         "rhubarbe pdu off pc01",
+        "rhubarbe pdu status pc01",
         "rhubarbe pdu on pc01",
+        "rhubarbe pdu status pc01",
         "uptime",
         "uptime",
         "uptime",
         "rhubarbe pdu on usrp01",
+        "rhubarbe pdu status usrp01",
     ]
     assert calls.count(b210.USB_DEVICES) == 3
 
@@ -97,28 +115,41 @@ def test_prepare_b210_node_checks(monkeypatch):
 
 
 @pytest.mark.parametrize("on", [False, True])
-def test_power_of_a_node_already_in_that_state(monkeypatch, on):
-    """``rhubarbe pdu off pc01`` on a node already off exits with code 1 (2026-12-21): the printed state decides."""
-    state = "ON" if on else "OFF"
-    output = f"relay-01@outlet-1 (pc01) already {state}\n"
+def test_power_checks_the_state(monkeypatch, on):
+    """The power command exits with code 1 whatever happened (2026-12-21): the status decides."""
+    states = {"usrp01": "OFF" if on else "ON"}
 
     async def run(args, timeout):
-        raise RuntimeError(f"exit code 1: {args[-1]}\n{output}")
+        return fake_pdu(states, args[-1])
+
+    async def sleep(_):
+        return None
 
     monkeypatch.setattr(b210, "_run", run)
-    assert asyncio.run(b210.power_b210_node("slice", "pc01", on=on)) == output
-    # the opposite state is still an error
-    with pytest.raises(RuntimeError, match="already"):
-        asyncio.run(b210.power_b210_node("slice", "pc01", on=not on))
+    monkeypatch.setattr(b210.asyncio, "sleep", sleep)
+    state = "ON" if on else "OFF"
+    assert asyncio.run(b210.power_b210_node("slice", "usrp01", on=on)) == f"relay-01@outlet-3 (usrp01): {state}\n"
+    # already in that state: "already ..." then the status
+    assert "already" in asyncio.run(b210.power_b210_node("slice", "usrp01", on=on))
 
 
-def test_power_on_failure_is_raised(monkeypatch):
+def test_power_fails_when_the_state_is_not_reached(monkeypatch):
+    calls = []
+
     async def run(args, timeout):
+        calls.append(args[-1])
+        if "status" in args[-1]:
+            return "relay-01@outlet-3 (usrp02): ON\n"
         raise RuntimeError(f"exit code 1: {args[-1]}\nNot booked")
 
+    async def sleep(_):
+        return None
+
     monkeypatch.setattr(b210, "_run", run)
-    with pytest.raises(RuntimeError, match="Not booked"):
-        asyncio.run(b210.power_b210_node("slice", "pc02", on=True))
+    monkeypatch.setattr(b210.asyncio, "sleep", sleep)
+    with pytest.raises(RuntimeError, match=r"usrp02: not OFF after rhubarbe pdu off\nNot booked"):
+        asyncio.run(b210.power_b210_node("slice", "usrp02", on=False, checks=3))
+    assert calls.count("rhubarbe pdu status usrp02") == 3
 
 
 class FakeManager:
