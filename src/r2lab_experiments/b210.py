@@ -131,8 +131,8 @@ def default_source_address(route: str) -> str:
 async def power_b210_node(slice_name: str, node: str, *, on: bool) -> str:
     """
     Power a miniPC and its B210 on or off (``rhubarbe pdu``, through the R2Lab gateway). As for the N3xx
-    (``interference.power_n3xx``), the state that rhubarbe prints, ``(pc01): OFF``, tells the outcome of a power off,
-    not its exit code.
+    (``interference.power_n3xx``), the state that rhubarbe prints tells the outcome, not its exit code: it exits with
+    code 1 on a node already in that state (2026-12-21: ``relay-01@outlet-1 (pc01) already OFF``).
     """
     if node not in B210_NODES:
         raise ValueError(f"node must be one of {list(B210_NODES)}")
@@ -140,7 +140,8 @@ async def power_b210_node(slice_name: str, node: str, *, on: bool) -> str:
     try:
         return await _run(gateway_command(slice_name, f"rhubarbe pdu {state.lower()} {node}"), 120)
     except RuntimeError as exc:
-        if f"({node}): {state}" in str(exc):
+        # "(pc01): OFF" as for the N3xx, or "(pc01) already OFF"
+        if re.search(rf"\({node}\):? (already )?{state}\b", str(exc)):
             return str(exc).split("\n", 1)[-1]
         raise
 

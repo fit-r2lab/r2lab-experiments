@@ -82,6 +82,22 @@ def test_prepare_b210_node_checks(monkeypatch):
         asyncio.run(b210.power_b210_node("slice", "pc03", on=True))
 
 
+@pytest.mark.parametrize("on", [False, True])
+def test_power_of_a_node_already_in_that_state(monkeypatch, on):
+    """``rhubarbe pdu off pc01`` on a node already off exits with code 1 (2026-12-21): the printed state decides."""
+    state = "ON" if on else "OFF"
+    output = f"relay-01@outlet-1 (pc01) already {state}\n"
+
+    async def run(args, timeout):
+        raise RuntimeError(f"exit code 1: {args[-1]}\n{output}")
+
+    monkeypatch.setattr(b210, "_run", run)
+    assert asyncio.run(b210.power_b210_node("slice", "pc01", on=on)) == output
+    # the opposite state is still an error
+    with pytest.raises(RuntimeError, match="already"):
+        asyncio.run(b210.power_b210_node("slice", "pc01", on=not on))
+
+
 def test_power_on_failure_is_raised(monkeypatch):
     async def run(args, timeout):
         raise RuntimeError(f"exit code 1: {args[-1]}\nNot booked")
