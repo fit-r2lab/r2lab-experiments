@@ -2,18 +2,20 @@
 OAI gNB on the USRP B210 of an R2Lab miniPC (pc01, pc02), which IFRAN deploys but cannot prepare.
 
 pc01 and pc02 (UM690: AMD Ryzen 9 6900HX, 32 GB) hold a B210 on USB 3. The B210 is a USB device: the gNB pod must run
-on the miniPC that holds it, which joins the Kubernetes cluster of the notebook as its RAN node. The R2Lab radio API
-knows no B210 and IFRAN has no provisioner for the miniPCs: the deployment model declares the miniPC as an already
-provisioned node, reached through the R2Lab gateway (as the R2Lab provisioner of IFRAN does for the UEs), and the B210
-as an already provisioned RU without provisioner, as in IFRAN's ``examples/b210/oai-ran``. This module does what IFRAN
-does not:
+on the miniPC that holds it. The miniPCs are on the R2Lab control network (192.168.3.0/24, behind the R2Lab gateway),
+which neither the BI VMs nor the SophiaNode servers reach (2026-12-21: no route from the VMs; from sopnode-f3, the
+R2Lab USRP VLAN reaches the N3xx but not pc01, whose ARP fails), and IFRAN 0.0.7 lets Kubernetes use the address of
+the default route of each node: the notebook runs the whole network on the miniPC, a one-node cluster (control plane,
+core and gNB), as IFRAN's ``examples/b210/oai-ran`` does. The R2Lab radio API knows no B210 and IFRAN has no
+provisioner for the miniPCs: the deployment model declares the miniPC as an already provisioned node, reached through
+the R2Lab gateway (as the R2Lab provisioner of IFRAN does for the UEs), and the B210 as an already provisioned RU
+without provisioner. This module does what IFRAN does not:
 
 - ``prepare_b210_node`` restarts the miniPC and its B210 (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
   waits for SSH and for the B210 on the USB bus, then checks that the CPU has AVX2 (OAI's minimum on x86_64), that
-  the OS is Debian-based (IFRAN's Kubernetes role uses apt), and whether a Kubernetes node of a previous run is left
-  on its disk (the miniPCs are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
-- ``check_b210_node_reach`` checks, before Kubernetes, that the miniPC and the Kubernetes control plane reach each
-  other on the addresses that kubeadm will use, and that the miniPC reaches the package and image registries;
+  the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts, and whether a
+  Kubernetes node of a previous run is left on its disk (the miniPCs are not reimaged: the notebook removes it with
+  IFRAN's ``remove`` action);
 - ``B210_CELLS``: the cells of the OAI B210 band n78 configurations (targets/PROJECTS/GENERIC-NR-5GC/CONF of
   openairinterface5g: ``gnb.sa.band78.fr1.24PRB.usrpb210.conf`` and ``gnb.sa.band78.fr1.106PRB.usrpb210.conf``), as
   IFRAN metamodel and advanced configuration: IFRAN derives the same carrier and initial BWPs from them.
@@ -24,15 +26,13 @@ import re
 import time
 from typing import Any
 
-from r2lab_experiments.interference import GATEWAY, SSH_OPTIONS, _run, gateway_command, node_ssh_command
+from r2lab_experiments.interference import GATEWAY, SSH_OPTIONS, _run, gateway_command
 
 __all__ = [
     "B210_CELLS",
     "B210_NODES",
     "B210_USRPS",
     "B210_USB_ID",
-    "check_b210_node_reach",
-    "default_source_address",
     "node_command",
     "power_b210_node",
     "prepare_b210_node",
@@ -97,11 +97,6 @@ CPU_INFO = "grep -m1 'model name' /proc/cpuinfo; grep -m1 -ow -E 'avx2|avx512f' 
 PYTHON_VERSION = "/usr/bin/python3 -c 'import sys; print(*sys.version_info[:2])' || true"
 # Kubelet configuration written by kubeadm join and removed by kubeadm reset (IFRAN's k8s remove role)
 KUBERNETES_LEFTOVER = "test -e /etc/kubernetes/kubelet.conf && echo leftover || echo clean"
-# Source address of the default route: the address that kubeadm advertises (control plane) or that the kubelet
-# registers (node)
-DEFAULT_SOURCE = "ip -4 route get 1.1.1.1"
-# Hosts that IFRAN's Kubernetes role and the pods need from the node: apt, Kubernetes packages, images
-REGISTRIES = ("archive.ubuntu.com", "pkgs.k8s.io", "registry-1.docker.io")
 # CPU frequency governor of every core set to performance, as IFRAN's examples/b210 does with cpufrequtils (from
 # https://kb.ettus.com/USRP_Host_Performance_Tuning_Tips_and_Tricks), through sysfs: no package to install. Prints the
 # governors afterwards; nothing when the kernel has no cpufreq driver.
@@ -125,14 +120,6 @@ def usb_devices(output: str) -> list[dict[str, str]]:
         if speed and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", device_id):
             devices.append({"id": device_id, "speed": speed, "name": name[0]})
     return devices
-
-
-def default_source_address(route: str) -> str:
-    """Source address in the output of ``ip -4 route get``."""
-    match = re.search(r"\bsrc (\d+\.\d+\.\d+\.\d+)", route)
-    if not match:
-        raise RuntimeError(f"No source address in: {route.strip()}")
-    return match.group(1)
 
 
 async def _rhubarbe(slice_name: str, command: str) -> str:
@@ -256,54 +243,3 @@ async def prepare_b210_node(
 async def set_performance_governor(slice_name: str, node: str, *, user: str = "root") -> str:
     """Set the performance CPU governor on the node; returns the governors of its cores (count per governor)."""
     return await _run(node_command(slice_name, node, PERFORMANCE_GOVERNOR, user=user), 60)
-
-
-async def check_b210_node_reach(
-    manager: Any, slice_name: str, node: str, *, user: str = "root", control_node: str | None = None
-) -> dict[str, Any]:
-    """
-    Check, before Kubernetes, what the miniPC needs to be a node of the cluster of the notebook's VMs.
-
-    The control plane (``control_node``, default the ``master_node`` of the deployment model) and the miniPC must
-    reach each other on the source addresses of their default routes, which kubeadm advertises and the kubelet
-    registers, and the miniPC must reach the apt, Kubernetes and image registries. Raises with what failed: the R2Lab
-    nodes are behind the R2Lab gateway, and the VMs may not reach them. Returns the addresses and results.
-    """
-    control_node = control_node or manager.deployment_model.params.k8s.master_node
-    control_ssh = node_ssh_command(manager, control_node)
-
-    def on_node(command: str) -> list[str]:
-        return node_command(slice_name, node, command, user=user)
-
-    node_route, control_route = await asyncio.gather(
-        _run(on_node(DEFAULT_SOURCE), 60), _run([*control_ssh, DEFAULT_SOURCE], 60)
-    )
-    node_ip, control_ip = default_source_address(node_route), default_source_address(control_route)
-
-    def ping(address: str) -> str:
-        # exit 0 even when nothing answers: the output tells
-        return f"ping -c 3 -W 2 {address} || true"
-
-    def tcp(host: str) -> str:
-        return f"timeout 10 bash -c '</dev/tcp/{host}/443' && echo {host} ok || echo {host} unreachable"
-
-    node_to_control, control_to_node, registries = await asyncio.gather(
-        _run(on_node(ping(control_ip)), 60),
-        _run([*control_ssh, ping(node_ip)], 60),
-        _run(on_node("; ".join(tcp(host) for host in REGISTRIES)), 120),
-    )
-    result = {
-        "node": f"{node} {node_ip}",
-        "control_plane": f"{control_node} {control_ip}",
-        "node_to_control": " 0% packet loss" in node_to_control,
-        "control_to_node": " 0% packet loss" in control_to_node,
-        "registries": {host: f"{host} ok" in registries for host in REGISTRIES},
-    }
-    failed = [name for name in ("node_to_control", "control_to_node") if not result[name]]
-    failed += [host for host, reached in result["registries"].items() if not reached]
-    if failed:
-        raise RuntimeError(
-            f"{node} cannot be a node of the cluster of {control_node}: {failed} failed\n{result}\n"
-            f"--- {node} -> {control_ip}\n{node_to_control}\n--- {control_node} -> {node_ip}\n{control_to_node}"
-        )
-    return result

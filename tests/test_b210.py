@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from r2lab_experiments import b210
-from r2lab_experiments.b210 import B210_CELLS, default_source_address, node_command, usb_devices
+from r2lab_experiments.b210 import B210_CELLS, node_command, usb_devices
 
 USB = """1d6b:0002 480 EHCI Host Controller
 2500:0020 5000 B210
@@ -14,19 +14,12 @@ USB = """1d6b:0002 480 EHCI Host Controller
 RYZEN = "model name\t: AMD Ryzen 9 6900HX with Radeon Graphics\navx2\n"
 SANDY_BRIDGE = "model name\t: Intel(R) Core(TM) i7-2600 CPU @ 3.40GHz\n"
 UBUNTU = "ubuntu 24.04\nlike: debian\n"
-NODE_ROUTE = "1.1.1.1 via 192.168.3.100 dev eth0 src 192.168.3.71 uid 0\n    cache\n"
-VM_ROUTE = "1.1.1.1 via 10.0.0.1 dev ens3 src 10.0.0.12 uid 0\n    cache\n"
-PING_OK = "3 packets transmitted, 3 received, 0% packet loss, time 2003ms\n"
-PING_LOST = "3 packets transmitted, 0 received, 100% packet loss, time 2040ms\n"
 
 
-def test_usb_devices_address_and_ssh():
+def test_usb_devices_and_ssh():
     devices = usb_devices(USB + "not a device line\n2500:0020\n")
     assert [d["id"] for d in devices] == ["1d6b:0002", "2500:0020", "046d:c31c"]
     assert devices[1] == {"id": "2500:0020", "speed": "5000", "name": "B210"}
-    assert default_source_address(NODE_ROUTE) == "192.168.3.71"
-    with pytest.raises(RuntimeError, match="No source address"):
-        default_source_address("unreachable")
     command = node_command("slice", "pc01", "uptime")
     assert command[-2:] == ["root@pc01", "uptime"]
     assert any("slice@faraday.inria.fr" in arg for arg in command)
@@ -164,48 +157,6 @@ def test_power_fails_when_the_state_is_not_reached(monkeypatch):
     with pytest.raises(RuntimeError, match=r"usrp02: not OFF after rhubarbe pdu off\nNot booked"):
         asyncio.run(b210.power_b210_node("slice", "usrp02", on=False, checks=3))
     assert calls.count("rhubarbe pdu status usrp02") == 3
-
-
-class FakeManager:
-    class deployment_model:  # noqa: N801 - stands for the attribute
-        class params:  # noqa: N801
-            class k8s:  # noqa: N801
-                master_node = "node1"
-
-
-def fake_reach(monkeypatch, *, control_to_node, registries):
-    async def run(args, timeout):
-        command = args[-1]
-        on_node = "root@pc01" in args
-        if command == b210.DEFAULT_SOURCE:
-            return NODE_ROUTE if on_node else VM_ROUTE
-        if command.startswith("ping"):
-            return PING_OK if on_node else control_to_node
-        return registries
-
-    monkeypatch.setattr(b210, "_run", run)
-    monkeypatch.setattr(b210, "node_ssh_command", lambda manager, node: ["ssh", f"root@{node}"])
-
-
-def test_check_b210_node_reach(monkeypatch):
-    fake_reach(
-        monkeypatch,
-        control_to_node=PING_OK,
-        registries="archive.ubuntu.com ok\npkgs.k8s.io ok\nregistry-1.docker.io ok\n",
-    )
-    result = asyncio.run(b210.check_b210_node_reach(FakeManager(), "slice", "pc01"))
-    assert result["node"] == "pc01 192.168.3.71" and result["control_plane"] == "node1 10.0.0.12"
-    assert result["node_to_control"] and result["control_to_node"] and all(result["registries"].values())
-
-
-def test_check_b210_node_reach_reports_what_failed(monkeypatch):
-    fake_reach(
-        monkeypatch,
-        control_to_node=PING_LOST,
-        registries="archive.ubuntu.com ok\npkgs.k8s.io unreachable\nregistry-1.docker.io ok\n",
-    )
-    with pytest.raises(RuntimeError, match=r"\['control_to_node', 'pkgs.k8s.io'\] failed"):
-        asyncio.run(b210.check_b210_node_reach(FakeManager(), "slice", "pc01"))
 
 
 def test_performance_governor(monkeypatch):
