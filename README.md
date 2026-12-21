@@ -110,8 +110,8 @@ the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reser
 
 - `r2lab_experiments.b210`: the R2Lab miniPCs with a USRP B210 (pc01, pc02), on which the `oai-b210` notebook runs
   the gNB, and that IFRAN cannot prepare (no provisioner, no B210 in the R2Lab radio API): restart of the miniPC and
-  its B210 (`rhubarbe pdu`), checks of the node (AVX2, Debian-based OS, B210 on USB 3, Kubernetes node left by a
-  previous run on its disk) and of the network between the miniPC and the Kubernetes control plane on the VMs, and the
+  its B210 (`rhubarbe pdu`, two outlets), checks of the node (AVX2, Debian-based OS, Python accepted by ansible-core,
+  B210 on the USB bus, Kubernetes node left by a previous run on its disk) and of the network between the miniPC and the Kubernetes control plane on the VMs, and the
   cells of the OAI B210 band n78 configurations (24 and 106 PRB) as IFRAN metamodel and advanced configuration.
 
 - `r2lab_experiments.outputs.record_outputs`: saves with each run what the notebook prints and the figures it shows

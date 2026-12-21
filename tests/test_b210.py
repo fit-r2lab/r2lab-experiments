@@ -50,7 +50,9 @@ def fake_pdu(states, command):
     raise RuntimeError(f"exit code 1: {command}\n{already}")
 
 
-def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=(USB,), leftover="clean", ssh_failures=0):
+def fake_node(
+    monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, python="3 12", usb=(USB,), leftover="clean", ssh_failures=0
+):
     """``usb``: what the USB bus shows at each look, the last one repeated."""
     calls = []
     states = {"usrp01": "ON", "pc01": "OFF"}  # as found on 2026-12-21
@@ -64,7 +66,12 @@ def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=(USB,), leftover
             raise RuntimeError("exit code 255: ssh: connect to host pc01 port 22: No route to host")
         if command == b210.USB_DEVICES:
             return usb[min(calls.count(command), len(usb)) - 1]
-        return {b210.CPU_INFO: cpu, b210.OS_RELEASE: os_release, b210.KUBERNETES_LEFTOVER: leftover}.get(command, "")
+        return {
+            b210.CPU_INFO: cpu,
+            b210.OS_RELEASE: os_release,
+            b210.PYTHON_VERSION: python,
+            b210.KUBERNETES_LEFTOVER: leftover,
+        }.get(command, "")
 
     async def sleep(_):
         return None
@@ -78,7 +85,7 @@ def test_prepare_b210_node(monkeypatch):
     # the B210 shows after its power on, first in its boot loader (WestBridge, USB 2)
     calls = fake_node(monkeypatch, ssh_failures=2, leftover="leftover\n", usb=(NO_B210, NO_B210, WESTBRIDGE))
     found = asyncio.run(b210.prepare_b210_node("slice", "pc01"))
-    assert found["cpu"].endswith("Ryzen 9 6900HX with Radeon Graphics")
+    assert found["cpu"].endswith("Ryzen 9 6900HX with Radeon Graphics") and found["python"] == "3.12"
     assert found["b210"] == {"id": "2500:0020", "speed": "480", "name": "WestBridge"} and found["kubernetes_leftover"]
     # both outlets off, the miniPC on until SSH answers, then the B210 on and waited for; each state checked
     assert calls[:11] == [
@@ -104,6 +111,13 @@ def test_prepare_b210_node_checks(monkeypatch):
         asyncio.run(b210.wait_b210("slice", "pc01", timeout=0))
     fake_node(monkeypatch, os_release="fedora 41\nlike: \n")
     with pytest.raises(RuntimeError, match="not Debian-based"):
+        asyncio.run(b210.prepare_b210_node("slice", "pc01"))
+    # pc01 on 2026-12-21: Ubuntu 20.04, Python 3.8.10, refused by ansible-core 2.21
+    fake_node(monkeypatch, os_release="ubuntu 20.04\nlike: debian\n", python="3 8")
+    with pytest.raises(RuntimeError, match=r"pc01: Python 3\.8 for Ansible, ansible-core needs 3\.\d+ or newer"):
+        asyncio.run(b210.prepare_b210_node("slice", "pc01"))
+    fake_node(monkeypatch, python="")
+    with pytest.raises(RuntimeError, match=r"Python none \(''\)"):
         asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     # a CPU without AVX2 (the i7-2600 of the standard fit nodes) would stop the gNB with "Illegal instruction"
     fake_node(monkeypatch, cpu=SANDY_BRIDGE)

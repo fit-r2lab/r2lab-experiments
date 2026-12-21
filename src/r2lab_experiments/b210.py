@@ -93,6 +93,8 @@ USB_DEVICES = (
 OS_RELEASE = ". /etc/os-release && echo $ID $VERSION_ID; echo like: $ID_LIKE"
 # CPU model on the first line, then the AVX flags of the CPU
 CPU_INFO = "grep -m1 'model name' /proc/cpuinfo; grep -m1 -ow -E 'avx2|avx512f' /proc/cpuinfo | sort -u; true"
+# Version of the Python that Ansible runs on the node (ansible_python_interpreter of IFRAN: /usr/bin/python3)
+PYTHON_VERSION = "/usr/bin/python3 -c 'import sys; print(*sys.version_info[:2])' || true"
 # Kubelet configuration written by kubeadm join and removed by kubeadm reset (IFRAN's k8s remove role)
 KUBERNETES_LEFTOVER = "test -e /etc/kubernetes/kubelet.conf && echo leftover || echo clean"
 # Source address of the default route: the address that kubeadm advertises (control plane) or that the kubelet
@@ -203,7 +205,8 @@ async def prepare_b210_node(
     miniPC is powered on and answers SSH, then the B210 is powered on and the node waits for it on its USB bus (the
     B210 has its own PDU outlet, ``B210_USRPS``). Raises when the CPU has no AVX2, when the OS is not Debian-based or
     when the B210 does not show on the USB bus. Returns the CPU model, the OS, the B210 seen on the bus and whether a
-    Kubernetes node of a previous run is left (``kubernetes_leftover``), which kubeadm join would refuse.
+    Kubernetes node of a previous run is left (``kubernetes_leftover``), which kubeadm join would refuse. Also raises
+    when the Python of the node is older than the installed ansible-core accepts on its targets.
     """
     usrp = B210_USRPS[node]
     output = await power_b210_node(slice_name, usrp, on=False)
@@ -220,6 +223,7 @@ async def prepare_b210_node(
 
     cpu = await run(CPU_INFO)
     os_release = await run(OS_RELEASE)
+    python = await run(PYTHON_VERSION)
     leftover = await run(KUBERNETES_LEFTOVER)
     # OAI needs AVX2 on x86_64 (doc/system_requirements.md), and its images are built with -march=native of the
     # build host: a CPU without AVX2 stops the gNB with "Illegal instruction"
@@ -227,10 +231,23 @@ async def prepare_b210_node(
         raise RuntimeError(f"{node}: CPU without AVX2 ({cpu.splitlines()[0]}): OAI needs AVX2")
     if not re.search(r"\b(debian|ubuntu)\b", os_release):
         raise RuntimeError(f"{node}: OS not Debian-based ({os_release}): IFRAN installs Kubernetes with apt")
+    # The modules of the installed ansible-core refuse an older Python on the node, and IFRAN's roles hide it
+    # (2026-12-21: ansible-core 2.21.4 needs 3.9, pc01 had Ubuntu 20.04 and Python 3.8.10: the k8s remove role
+    # failed on "object of type 'dict' has no attribute 'rc'")
+    from ansible.module_utils.basic import _PY_MIN
+
+    version = tuple(int(part) for part in python.split()) if re.fullmatch(r"\d+ \d+", python) else None
+    if version is None or version < _PY_MIN:
+        found = ".".join(map(str, version)) if version else f"none ({python!r})"
+        raise RuntimeError(
+            f"{node}: Python {found} for Ansible, ansible-core needs {'.'.join(map(str, _PY_MIN))} or newer on the "
+            f"node ({os_release.splitlines()[0]}): IFRAN's roles cannot run there"
+        )
     return {
         "node": node,
         "cpu": cpu.splitlines()[0],
         "os": os_release,
+        "python": ".".join(map(str, version)),
         "b210": await wait_b210(slice_name, node, user=user),
         "kubernetes_leftover": leftover == "leftover",
     }
