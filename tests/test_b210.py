@@ -33,7 +33,12 @@ def test_usb_devices_address_and_ssh():
     assert any("slice@faraday.inria.fr" in arg for arg in command)
 
 
-def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=USB, leftover="clean", ssh_failures=0):
+NO_B210 = "0e8d:0608 480 Wireless_Device\n1d6b:0002 480 xHCI Host Controller\n"
+WESTBRIDGE = "2500:0020 480 WestBridge\n" + NO_B210
+
+
+def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=(USB,), leftover="clean", ssh_failures=0):
+    """``usb``: what the USB bus shows at each look, the last one repeated."""
     calls = []
 
     async def run(args, timeout):
@@ -43,12 +48,9 @@ def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=USB, leftover="c
             raise RuntimeError(f"exit code 1: {command}\n{OFF}")
         if command == "uptime" and calls.count("uptime") <= ssh_failures:
             raise RuntimeError("exit code 255: ssh: connect to host pc01 port 22: No route to host")
-        return {
-            b210.CPU_INFO: cpu,
-            b210.OS_RELEASE: os_release,
-            b210.USB_DEVICES: usb,
-            b210.KUBERNETES_LEFTOVER: leftover,
-        }.get(command, "")
+        if command == b210.USB_DEVICES:
+            return usb[min(calls.count(command), len(usb)) - 1]
+        return {b210.CPU_INFO: cpu, b210.OS_RELEASE: os_release, b210.KUBERNETES_LEFTOVER: leftover}.get(command, "")
 
     async def sleep(_):
         return None
@@ -59,18 +61,29 @@ def fake_node(monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, usb=USB, leftover="c
 
 
 def test_prepare_b210_node(monkeypatch):
-    calls = fake_node(monkeypatch, ssh_failures=2, leftover="leftover\n")
+    # the B210 shows after its power on, first in its boot loader (WestBridge, USB 2)
+    calls = fake_node(monkeypatch, ssh_failures=2, leftover="leftover\n", usb=(NO_B210, NO_B210, WESTBRIDGE))
     found = asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     assert found["cpu"].endswith("Ryzen 9 6900HX with Radeon Graphics")
-    assert found["b210"]["speed"] == "5000" and found["kubernetes_leftover"]
-    # restart through the PDU (the power off exits 1), then SSH tried until the node answers
-    assert calls[:5] == ["rhubarbe pdu off pc01", "rhubarbe pdu on pc01", "uptime", "uptime", "uptime"]
+    assert found["b210"] == {"id": "2500:0020", "speed": "480", "name": "WestBridge"} and found["kubernetes_leftover"]
+    # both outlets off (the miniPC one exits 1), the miniPC on until SSH answers, then the B210 on and waited for
+    assert calls[:7] == [
+        "rhubarbe pdu off usrp01",
+        "rhubarbe pdu off pc01",
+        "rhubarbe pdu on pc01",
+        "uptime",
+        "uptime",
+        "uptime",
+        "rhubarbe pdu on usrp01",
+    ]
+    assert calls.count(b210.USB_DEVICES) == 3
 
 
 def test_prepare_b210_node_checks(monkeypatch):
-    fake_node(monkeypatch, usb="1d6b:0002 480 EHCI Host Controller\n")
-    with pytest.raises(RuntimeError, match="no B210"):
-        asyncio.run(b210.prepare_b210_node("slice", "pc01"))
+    # 2026-12-21: usrp01 off, the bus of pc01 shows no B210
+    fake_node(monkeypatch, usb=(NO_B210,))
+    with pytest.raises(RuntimeError, match=r"no B210 \(2500:0020\) on the USB bus after 0 s"):
+        asyncio.run(b210.wait_b210("slice", "pc01", timeout=0))
     fake_node(monkeypatch, os_release="fedora 41\nlike: \n")
     with pytest.raises(RuntimeError, match="not Debian-based"):
         asyncio.run(b210.prepare_b210_node("slice", "pc01"))
@@ -80,6 +93,7 @@ def test_prepare_b210_node_checks(monkeypatch):
         asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     with pytest.raises(ValueError, match="node must be one of"):
         asyncio.run(b210.power_b210_node("slice", "pc03", on=True))
+    assert b210.B210_USRPS == {"pc01": "usrp01", "pc02": "usrp02"}
 
 
 @pytest.mark.parametrize("on", [False, True])

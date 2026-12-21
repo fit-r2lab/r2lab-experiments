@@ -8,10 +8,10 @@ provisioned node, reached through the R2Lab gateway (as the R2Lab provisioner of
 as an already provisioned RU without provisioner, as in IFRAN's ``examples/b210/oai-ran``. This module does what IFRAN
 does not:
 
-- ``prepare_b210_node`` restarts the miniPC and its B210 with ``rhubarbe pdu`` (R2Lab gateway), waits for SSH, then
-  checks that the CPU has AVX2 (OAI's minimum on x86_64), that the OS is Debian-based (IFRAN's Kubernetes role uses
-  apt), that the B210 is on the USB bus, and whether a Kubernetes node of a previous run is left on its disk (the
-  miniPCs are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
+- ``prepare_b210_node`` restarts the miniPC and its B210 (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
+  waits for SSH and for the B210 on the USB bus, then checks that the CPU has AVX2 (OAI's minimum on x86_64), that
+  the OS is Debian-based (IFRAN's Kubernetes role uses apt), and whether a Kubernetes node of a previous run is left
+  on its disk (the miniPCs are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
 - ``check_b210_node_reach`` checks, before Kubernetes, that the miniPC and the Kubernetes control plane reach each
   other on the addresses that kubeadm will use, and that the miniPC reaches the package and image registries;
 - ``B210_CELLS``: the cells of the OAI B210 band n78 configurations (targets/PROJECTS/GENERIC-NR-5GC/CONF of
@@ -29,6 +29,7 @@ from r2lab_experiments.interference import GATEWAY, SSH_OPTIONS, _run, gateway_c
 __all__ = [
     "B210_CELLS",
     "B210_NODES",
+    "B210_USRPS",
     "B210_USB_ID",
     "check_b210_node_reach",
     "default_source_address",
@@ -37,11 +38,15 @@ __all__ = [
     "prepare_b210_node",
     "set_performance_governor",
     "usb_devices",
+    "wait_b210",
     "wait_ssh",
 ]
 
-# R2Lab miniPCs with a B210 (power: rhubarbe pdu, which also powers the device attached to them)
+# R2Lab miniPCs with a B210, and the PDU outlet of the B210 of each one: the B210 has its own outlet, which the power
+# of the miniPC does not switch. 2026-12-21: with usrp01 (relay-01@outlet-3) off, no B210 on the USB bus of pc01;
+# once usrp01 was on, the B210 showed on pc01. pc02 with usrp02: by their names, not checked yet.
 B210_NODES = ("pc01", "pc02")
+B210_USRPS = {"pc01": "usrp01", "pc02": "usrp02"}
 # USB vendor:product of the Ettus B200/B210 (lsusb: "Ettus Research LLC USRP B210")
 B210_USB_ID = "2500:0020"
 
@@ -130,12 +135,12 @@ def default_source_address(route: str) -> str:
 
 async def power_b210_node(slice_name: str, node: str, *, on: bool) -> str:
     """
-    Power a miniPC and its B210 on or off (``rhubarbe pdu``, through the R2Lab gateway). As for the N3xx
+    Power a miniPC or its B210 (``usrp01``...) on or off (``rhubarbe pdu``, through the R2Lab gateway). As for the N3xx
     (``interference.power_n3xx``), the state that rhubarbe prints tells the outcome, not its exit code: it exits with
     code 1 on a node already in that state (2026-12-21: ``relay-01@outlet-1 (pc01) already OFF``).
     """
-    if node not in B210_NODES:
-        raise ValueError(f"node must be one of {list(B210_NODES)}")
+    if node not in (*B210_NODES, *B210_USRPS.values()):
+        raise ValueError(f"node must be one of {[*B210_NODES, *B210_USRPS.values()]}")
     state = "ON" if on else "OFF"
     try:
         return await _run(gateway_command(slice_name, f"rhubarbe pdu {state.lower()} {node}"), 120)
@@ -158,30 +163,51 @@ async def wait_ssh(slice_name: str, node: str, *, user: str = "root", timeout: f
             await asyncio.sleep(period)
 
 
+async def wait_b210(
+    slice_name: str, node: str, *, user: str = "root", timeout: float = 180, period: float = 5
+) -> dict[str, str]:
+    """
+    Wait until the B210 is on the USB bus of the node; returns it. Before UHD loads its firmware, the B210 shows as
+    ``2500:0020 480 WestBridge`` (USB 2, Cypress boot loader); after, as ``2500:0020 5000`` on a USB 3 bus (lsusb on
+    pc01, 2026-12-21). Raises with the devices of the bus after ``timeout`` seconds.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        usb = usb_devices(await _run(node_command(slice_name, node, USB_DEVICES, user=user), 60))
+        if b210 := [device for device in usb if device["id"] == B210_USB_ID]:
+            return b210[0]
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"{node}: no B210 ({B210_USB_ID}) on the USB bus after {timeout} s: {usb}")
+        await asyncio.sleep(period)
+
+
 async def prepare_b210_node(
     slice_name: str, node: str, *, user: str = "root", off_seconds: float = 20, quiet: bool = True
 ) -> dict[str, Any]:
     """
-    Restart the miniPC and its B210 (power off, then on: a node left on keeps the processes of a previous run, such as
-    a gNB still transmitting), wait for SSH, then check the node.
+    Restart the miniPC and its B210, then check the node.
 
-    Raises when the CPU has no AVX2, when the OS is not Debian-based or when no B210 is on the USB bus. Returns the
-    CPU model, the OS, the B210 seen on the bus (speed 5000: USB 3) and whether a Kubernetes node of a previous run is
-    left (``kubernetes_leftover``), which kubeadm join would refuse.
+    Both are powered off (a node left on keeps the processes of a previous run, such as a gNB still transmitting), the
+    miniPC is powered on and answers SSH, then the B210 is powered on and the node waits for it on its USB bus (the
+    B210 has its own PDU outlet, ``B210_USRPS``). Raises when the CPU has no AVX2, when the OS is not Debian-based or
+    when the B210 does not show on the USB bus. Returns the CPU model, the OS, the B210 seen on the bus and whether a
+    Kubernetes node of a previous run is left (``kubernetes_leftover``), which kubeadm join would refuse.
     """
-    output = await power_b210_node(slice_name, node, on=False)
+    usrp = B210_USRPS[node]
+    output = await power_b210_node(slice_name, usrp, on=False)
+    output += await power_b210_node(slice_name, node, on=False)
     await asyncio.sleep(off_seconds)
     output += await power_b210_node(slice_name, node, on=True)
     output += await wait_ssh(slice_name, node, user=user)
+    output += await power_b210_node(slice_name, usrp, on=True)
     if not quiet:
-        print(f"{node}: power off, on\n{output}")
+        print(f"{node}, {usrp}: power off, on\n{output}")
 
     async def run(command: str) -> str:
         return (await _run(node_command(slice_name, node, command, user=user), 60)).strip()
 
     cpu = await run(CPU_INFO)
     os_release = await run(OS_RELEASE)
-    usb = usb_devices(await run(USB_DEVICES))
     leftover = await run(KUBERNETES_LEFTOVER)
     # OAI needs AVX2 on x86_64 (doc/system_requirements.md), and its images are built with -march=native of the
     # build host: a CPU without AVX2 stops the gNB with "Illegal instruction"
@@ -189,14 +215,11 @@ async def prepare_b210_node(
         raise RuntimeError(f"{node}: CPU without AVX2 ({cpu.splitlines()[0]}): OAI needs AVX2")
     if not re.search(r"\b(debian|ubuntu)\b", os_release):
         raise RuntimeError(f"{node}: OS not Debian-based ({os_release}): IFRAN installs Kubernetes with apt")
-    b210 = [device for device in usb if device["id"] == B210_USB_ID]
-    if not b210:
-        raise RuntimeError(f"{node}: no B210 ({B210_USB_ID}) on the USB bus after the power on: {usb}")
     return {
         "node": node,
         "cpu": cpu.splitlines()[0],
         "os": os_release,
-        "b210": b210[0],
+        "b210": await wait_b210(slice_name, node, user=user),
         "kubernetes_leftover": leftover == "leftover",
     }
 
