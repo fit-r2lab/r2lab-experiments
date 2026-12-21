@@ -13,9 +13,9 @@ without provisioner. This module does what IFRAN does not:
 
 - ``prepare_b210_node`` restarts the miniPC and its B210 (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
   waits for SSH and for the B210 on the USB bus, then checks that the CPU has AVX2 (OAI's minimum on x86_64), that
-  the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts, and whether a
-  Kubernetes node of a previous run is left on its disk (the miniPCs are not reimaged: the notebook removes it with
-  IFRAN's ``remove`` action);
+  the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts and without
+  Docker, and what IFRAN's Kubernetes roles left of a previous run on its disk, cleanup cell run or not (the miniPCs
+  are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
 - ``B210_CELLS``: the cells of the OAI B210 band n78 configurations (targets/PROJECTS/GENERIC-NR-5GC/CONF of
   openairinterface5g: ``gnb.sa.band78.fr1.24PRB.usrpb210.conf`` and ``gnb.sa.band78.fr1.106PRB.usrpb210.conf``), as
   IFRAN metamodel and advanced configuration: IFRAN derives the same carrier and initial BWPs from them.
@@ -95,8 +95,19 @@ OS_RELEASE = ". /etc/os-release && echo $ID $VERSION_ID; echo like: $ID_LIKE"
 CPU_INFO = "grep -m1 'model name' /proc/cpuinfo; grep -m1 -ow -E 'avx2|avx512f' /proc/cpuinfo | sort -u; true"
 # Version of the Python that Ansible runs on the node (ansible_python_interpreter of IFRAN: /usr/bin/python3)
 PYTHON_VERSION = "/usr/bin/python3 -c 'import sys; print(*sys.version_info[:2])' || true"
-# Kubelet configuration written by kubeadm join and removed by kubeadm reset (IFRAN's k8s remove role)
-KUBERNETES_LEFTOVER = "test -e /etc/kubernetes/kubelet.conf && echo leftover || echo clean"
+# What IFRAN's k8s prepare, create and join roles leave on the node, and its remove role deletes: printed when found.
+# Any of them means a previous run whose cleanup cell did not run, or a stage that failed halfway (a kubeadm init that
+# left its manifests, a prepare without create), which the next deployment would trip over.
+KUBERNETES_LEFTOVER = (
+    "for p in /etc/kubernetes /var/lib/kubelet /etc/containerd /etc/cni /etc/apt/sources.list.d/kubernetes.sources "
+    "/etc/apt/sources.list.d/kubernetes.list; do [ -e $p ] && echo $p; done; command -v kubeadm; true"
+)
+# Docker packages: IFRAN installs the containerd of Ubuntu, which conflicts with containerd.io of Docker (apt removes
+# docker-ce with it), and its remove role stops containerd and deletes /etc/containerd and /var/lib/containerd
+DOCKER_PACKAGES = (
+    "dpkg-query -W -f='${Package} ${Status}\\n' docker-ce containerd.io 2>/dev/null | "
+    "awk '/install ok installed/ {print $1}'; true"
+)
 # CPU frequency governor of every core set to performance, as IFRAN's examples/b210 does with cpufrequtils (from
 # https://kb.ettus.com/USRP_Host_Performance_Tuning_Tips_and_Tricks), through sysfs: no package to install. Prints the
 # governors afterwards; nothing when the kernel has no cpufreq driver.
@@ -191,9 +202,11 @@ async def prepare_b210_node(
     Both are powered off (a node left on keeps the processes of a previous run, such as a gNB still transmitting), the
     miniPC is powered on and answers SSH, then the B210 is powered on and the node waits for it on its USB bus (the
     B210 has its own PDU outlet, ``B210_USRPS``). Raises when the CPU has no AVX2, when the OS is not Debian-based or
-    when the B210 does not show on the USB bus. Returns the CPU model, the OS, the B210 seen on the bus and whether a
-    Kubernetes node of a previous run is left (``kubernetes_leftover``), which kubeadm join would refuse. Also raises
-    when the Python of the node is older than the installed ansible-core accepts on its targets.
+    when the B210 does not show on the USB bus. Returns the CPU model, the OS, the B210 seen on the bus and what IFRAN's
+    Kubernetes roles left of a previous run (``kubernetes_leftover``: paths and kubeadm, empty on a clean node), which
+    IFRAN's remove action must delete before the deployment: the cleanup cell of the previous run may not have run.
+    Also raises when the Python of the node is older than the installed ansible-core accepts on its targets, and when
+    Docker is installed.
     """
     usrp = B210_USRPS[node]
     output = await power_b210_node(slice_name, usrp, on=False)
@@ -212,6 +225,7 @@ async def prepare_b210_node(
     os_release = await run(OS_RELEASE)
     python = await run(PYTHON_VERSION)
     leftover = await run(KUBERNETES_LEFTOVER)
+    docker = await run(DOCKER_PACKAGES)
     # OAI needs AVX2 on x86_64 (doc/system_requirements.md), and its images are built with -march=native of the
     # build host: a CPU without AVX2 stops the gNB with "Illegal instruction"
     if "avx2" not in cpu.split():
@@ -230,13 +244,21 @@ async def prepare_b210_node(
             f"{node}: Python {found} for Ansible, ansible-core needs {'.'.join(map(str, _PY_MIN))} or newer on the "
             f"node ({os_release.splitlines()[0]}): IFRAN's roles cannot run there"
         )
+    # 2026-12-21: pc02 still had the Docker of its former demo-oai.py (SLICES) setup
+    if docker:
+        packages = " ".join(docker.split())
+        raise RuntimeError(
+            f"{node}: Docker installed ({packages}), which IFRAN's containerd conflicts with: remove it on the node "
+            "with apt-get purge -y docker-ce docker-ce-cli docker-ce-rootless-extras docker-buildx-plugin "
+            "docker-compose-plugin containerd.io && apt-get autoremove -y"
+        )
     return {
         "node": node,
         "cpu": cpu.splitlines()[0],
         "os": os_release,
         "python": ".".join(map(str, version)),
         "b210": await wait_b210(slice_name, node, user=user),
-        "kubernetes_leftover": leftover == "leftover",
+        "kubernetes_leftover": leftover.split(),
     }
 
 

@@ -44,7 +44,7 @@ def fake_pdu(states, command):
 
 
 def fake_node(
-    monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, python="3 12", usb=(USB,), leftover="clean", ssh_failures=0
+    monkeypatch, *, cpu=RYZEN, os_release=UBUNTU, python="3 12", usb=(USB,), leftover="", docker="", ssh_failures=0
 ):
     """``usb``: what the USB bus shows at each look, the last one repeated."""
     calls = []
@@ -64,6 +64,7 @@ def fake_node(
             b210.OS_RELEASE: os_release,
             b210.PYTHON_VERSION: python,
             b210.KUBERNETES_LEFTOVER: leftover,
+            b210.DOCKER_PACKAGES: docker,
         }.get(command, "")
 
     async def sleep(_):
@@ -76,10 +77,13 @@ def fake_node(
 
 def test_prepare_b210_node(monkeypatch):
     # the B210 shows after its power on, first in its boot loader (WestBridge, USB 2)
-    calls = fake_node(monkeypatch, ssh_failures=2, leftover="leftover\n", usb=(NO_B210, NO_B210, WESTBRIDGE))
+    calls = fake_node(
+        monkeypatch, ssh_failures=2, leftover="/etc/kubernetes\n/usr/bin/kubeadm\n", usb=(NO_B210, NO_B210, WESTBRIDGE)
+    )
     found = asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     assert found["cpu"].endswith("Ryzen 9 6900HX with Radeon Graphics") and found["python"] == "3.12"
-    assert found["b210"] == {"id": "2500:0020", "speed": "480", "name": "WestBridge"} and found["kubernetes_leftover"]
+    assert found["b210"] == {"id": "2500:0020", "speed": "480", "name": "WestBridge"}
+    assert found["kubernetes_leftover"] == ["/etc/kubernetes", "/usr/bin/kubeadm"]
     # both outlets off, the miniPC on until SSH answers, then the B210 on and waited for; each state checked
     assert calls[:11] == [
         "rhubarbe pdu off usrp01",
@@ -112,6 +116,13 @@ def test_prepare_b210_node_checks(monkeypatch):
     fake_node(monkeypatch, python="")
     with pytest.raises(RuntimeError, match=r"Python none \(''\)"):
         asyncio.run(b210.prepare_b210_node("slice", "pc01"))
+    # 2026-12-21: pc02 kept the Docker of its demo-oai.py setup
+    fake_node(monkeypatch, docker="containerd.io\ndocker-ce\n")
+    with pytest.raises(RuntimeError, match=r"pc01: Docker installed \(containerd\.io docker-ce\)"):
+        asyncio.run(b210.prepare_b210_node("slice", "pc01"))
+    # a clean node (after IFRAN's remove action): nothing left
+    fake_node(monkeypatch)
+    assert asyncio.run(b210.prepare_b210_node("slice", "pc01"))["kubernetes_leftover"] == []
     # a CPU without AVX2 (the i7-2600 of the standard fit nodes) would stop the gNB with "Illegal instruction"
     fake_node(monkeypatch, cpu=SANDY_BRIDGE)
     with pytest.raises(RuntimeError, match="without AVX2"):
