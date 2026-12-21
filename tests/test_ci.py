@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import urllib.error
@@ -311,6 +312,24 @@ def test_release_saved_without_models_releases_nothing(tmp_path):
 def test_release_saved_without_models(tmp_path, capsys):
     assert ci._release_saved(tmp_path) == 0
     assert "nothing was provisioned" in capsys.readouterr().out
+
+
+def test_release_saved_twice_releases_once(tmp_path, capsys):
+    # the notebook released everything: the release step of the CI must not power off again (R2Lab lease given back)
+    model = tmp_path / ci.DEPLOYMENT_MODEL_FILE
+    model.write_text("nodes: {}\n")
+    digest = hashlib.sha256(model.read_bytes()).hexdigest()
+    (tmp_path / ci.RELEASED_FILE).write_text(json.dumps({"deployment_model": digest, "released_at": "x"}))
+    assert ci._release_saved(tmp_path) == 0
+    assert "already released" in capsys.readouterr().out
+
+
+def test_release_saved_of_another_run_releases_again(tmp_path):
+    # released file of a former run in the same directory (by hand): the models of this run are released
+    (tmp_path / ci.DEPLOYMENT_MODEL_FILE).write_text("nodes: {}\n")
+    (tmp_path / ci.RELEASED_FILE).write_text(json.dumps({"deployment_model": "former", "released_at": "x"}))
+    with pytest.raises(FileNotFoundError):  # goes on to the models: the metamodel file of this test is missing
+        asyncio.run(ci.release_saved(tmp_path))
 
 
 def test_reserve_testbed_records_its_reservations(monkeypatch, tmp_path):

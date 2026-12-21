@@ -15,10 +15,13 @@ minutes. ``provision_testbed`` does this power-off while the nodes are provision
 the models the notebook saved, then deletes the reservations made by ``reserve_testbed`` (POS calendar entries and
 R2Lab lease, recorded in the reservations file; a running reservation of ours that was kept is left). The notebook
 runs it last, and the CI runs it again (``python -m r2lab_experiments.ci release <directory>``), since papermill stops
-at the first failing cell.
+at the first failing cell. A complete release is recorded in the released file: the second call then does nothing,
+instead of powering off RUs and UEs whose R2Lab lease it has just given back (HTTP 403, a passed test reported as
+failed).
 """
 
 import asyncio
+import hashlib
 import json
 import math
 import subprocess
@@ -40,6 +43,8 @@ DEPLOYMENT_MODEL_FILE = "ci_deployment_model.yaml"
 # Reservations made by reserve_testbed (POS calendar entries, R2Lab lease), deleted by release_saved, which keeps
 # them there as a trace of the test (when each one was given back)
 RESERVATIONS_FILE = "ci-reservations.json"
+# Written by release_saved once everything of the saved models is released: digest of the deployment model file
+RELEASED_FILE = "ci-released.json"
 # R2Lab leases and POS calendar entries start and end on multiples of 10 minutes
 LEASE_STEP = timedelta(minutes=10)
 # Dates of the POS calendar (local time of the testbed, the timezone of the POS provisioner)
@@ -362,13 +367,22 @@ async def release_saved(directory: Path) -> dict[str, Exception] | None:
     model_file = directory / DEPLOYMENT_MODEL_FILE
     if not model_file.is_file():
         return None
+    digest = hashlib.sha256(model_file.read_bytes()).hexdigest()
+    released = directory / RELEASED_FILE
+    if released.is_file() and json.loads(released.read_text()).get("deployment_model") == digest:
+        print(f"{model_file}: already released")
+        return {}
     prov = ProvisioningManagement(
         metamodel=MetaModel.from_yaml((directory / METAMODEL_FILE).read_text()),
         deployment_model=DeploymentModel.from_yaml(model_file.read_text()),
     )
     vm_nodes = [name for name, node in prov.deployment_model.nodes.items() if node.provisioner == "bi"]
     failed = await release(prov, vm_nodes)
-    return failed | await release_reservations(directory, _r2lab_params(prov))
+    failed |= await release_reservations(directory, _r2lab_params(prov))
+    if not failed:
+        released_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        released.write_text(json.dumps({"deployment_model": digest, "released_at": released_at}, indent=2) + "\n")
+    return failed
 
 
 async def release_reservations(directory: Path, r2lab: Any) -> dict[str, Exception]:
