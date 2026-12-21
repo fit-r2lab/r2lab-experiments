@@ -19,14 +19,15 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
+| `notebooks/oai-b210` | OAI gNB on an R2Lab miniPC (pc01 or pc02), official OAI image, no monitoring | USRP B210 (USB 3) | – |
 | `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
 | `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ci-oai` | CI test of a duranta-images build: OAI gNB, then OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | AW2S Jaguar, then benetel1, benetel2 | F1, du01 → du02 |
 | `notebooks/emulation` | Emulated on VMs: OAI gNB (RF simulator), OCUDU gNB (ZeroMQ) or UERANSIM; Open5GS, OAI or free5gc core | – (simulated UEs) | – |
 
-Each notebook has its monitoring profile (`monitoring.yaml`), the Prometheus queries of its experiments
-(`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
+Each notebook with monitoring (all but `oai-b210`) has its monitoring profile (`monitoring.yaml`), the Prometheus
+queries of its experiments (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
 
 Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
 playbook of this repository: provisioning of the nodes, RUs and UEs; Kubernetes; core (and RIC) with the RAN node
@@ -80,7 +81,8 @@ The SLICES CLI must be logged in (`slices auth login`). R2Lab and the POS nodes 
 use, reserved for 2 hours at most: before provisioning, each notebook reserves those of its deployment model
 (`r2lab_experiments.reservation`), keeps those already reserved by you as they are, and stops, reserving nothing, when
 one is reserved by someone else. Only the RAN nodes are servers
-(POS: `sopnode-f1`/`f2` for AW2S, `sopnode-f3`/`f4` for Benetel); the Kubernetes control plane, the core, the CUs, the
+(POS: `sopnode-f1`/`f2` for AW2S, `sopnode-f3`/`f4` for Benetel; the R2Lab miniPC of the B210, pc01 or pc02, for
+`oai-b210`); the Kubernetes control plane, the core, the CUs, the
 RIC and the monitoring run on VMs (BI), destroyed by the last cell of each notebook, which also powers off the RUs and
 the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reservations of the notebook, made or kept.
 
@@ -105,6 +107,12 @@ the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reser
   (sections, Prometheus means and time series, iperf throughput per section, emission bands of each waveform, signal
   and noise per RB from the CSI and RBs hit, uplink statistics of the OAI gNB from its logs, run summaries, Grafana
   annotations).
+
+- `r2lab_experiments.b210`: the R2Lab miniPCs with a USRP B210 (pc01, pc02), on which the `oai-b210` notebook runs
+  the gNB, and that IFRAN cannot prepare (no provisioner, no B210 in the R2Lab radio API): restart of the miniPC and
+  its B210 (`rhubarbe pdu`), checks of the node (AVX2, Debian-based OS, B210 on USB 3, Kubernetes node left by a
+  previous run on its disk) and of the network between the miniPC and the Kubernetes control plane on the VMs, and the
+  cells of the OAI B210 band n78 configurations (24 and 106 PRB) as IFRAN metamodel and advanced configuration.
 
 - `r2lab_experiments.outputs.record_outputs`: saves with each run what the notebook prints and the figures it shows
   from the run on (`<run directory>/notebook/outputs.txt` and `figures/`); `stop_outputs` stops it before a new test.
