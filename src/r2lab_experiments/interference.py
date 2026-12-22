@@ -65,11 +65,12 @@ __all__ = [
 GATEWAY = "faraday.inria.fr"
 # Fit nodes with a USRP used by the 5g_ansible interference scenario (deploy.sh get_fit_info)
 FIT_USRPS = {"b210": 2, "b205mini": 8}
-# UHD device arguments of the R2Lab N300 and N320, as in 5g_ansible (roles/scenarios/interference/run): each one has
-# a fixed management and data address on 192.168.3.0/24
+# UHD device arguments of the R2Lab N300 and N320: only their fixed management address (RJ45, 192.168.3.0/24). The
+# data go through an SFP+ port (192.168.235.0/24, DHCP on VLAN 3010), whose address the device advertises at
+# discovery: addr set to the management address sends the CHDR traffic to the RJ45 ("Connection refused")
 N3XX_USRPS = {
-    "n300": "product=n300,serial=31D98C7,addr=192.168.3.151,mgmt_addr=192.168.3.151",
-    "n320": "product=n320,serial=31B3A77,addr=192.168.3.152,mgmt_addr=192.168.3.152,master_clock_rate=245.76e6",
+    "n300": "product=n300,serial=31D98C7,mgmt_addr=192.168.3.151",
+    "n320": "product=n320,serial=31B3A77,mgmt_addr=192.168.3.152,master_clock_rate=245.76e6",
 }
 # UHD 4.7 and GNU Radio built in /usr/local by the uhd_gnuradio role: GNU Radio must use this libuhd, not a system one
 # (5g_ansible), and its Python modules, which the Debian layout puts in /usr/local/lib/python3/dist-packages

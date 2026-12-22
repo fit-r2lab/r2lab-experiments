@@ -659,7 +659,7 @@ def test_wait_n3xx_rfnoc_waits_for_the_data_links(monkeypatch):
     monkeypatch.setattr(interference, "_run", run)
     monkeypatch.setattr(interference.asyncio, "sleep", sleep)
     assert asyncio.run(interference.wait_n3xx_rfnoc(["ssh", "x"], "n320")) == "probe ok"
-    assert len(probes) == 2 and all("addr=192.168.3.152,mgmt_addr=192.168.3.152" in p for p in probes)
+    assert len(probes) == 2 and all("serial=31B3A77,mgmt_addr=192.168.3.152," in p and ",addr=" not in p for p in probes)
 
 
 def test_restart_n3xx(monkeypatch):
