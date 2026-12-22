@@ -32,6 +32,14 @@ fhi72:
    | regex_replace('^  radio: [^\n]*$', '  radio: fhi72  # O-RAN 7.2 fronthaul', multiline=True)
    | regex_replace(nf_pattern, '\\1\n      hugepages1Gi: ' ~ hugepages, multiline=True)
    | regex_replace('^(readinessProbe: )', fhi72_block ~ '\\1', multiline=True) -}}
+{% elif (component.get('derived_radio_config') or {}).get('radio') == 'n3xx' %}
+{# USRP N300/N320 (radio n3xx): the pod reaches the management address of the N3xx (192.168.3.0/24) through its #}
+{# interface on the R2Lab USRP VLAN (r2lab_usrp), not through the pod network: the N3xx answers the UHD discovery #}
+{# from the address of its SFP+ port (192.168.235.0/24), a reply that the NAT of the pod network drops (2026-12-22: #}
+{# "No USRP Device Found" in the gNB, conntrack [UNREPLIED]). The route is inserted as text after that interface. #}
+{% set values %}{% include 'ran/oai/oai-' ~ component.type ~ '/values.yaml.j2' %}{% endset %}
+{{ values | regex_replace('^(      hostInterface: "r2lab_usrp")$', '\\1\n      routes: [{"dst": "192.168.3.0/24"}]',
+                          multiline=True) -}}
 {% else %}
 {% include 'ran/oai/oai-' ~ component.type ~ '/values.yaml.j2' %}
 {% endif %}

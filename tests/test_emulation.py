@@ -291,6 +291,42 @@ def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None, derived_r
     return yaml.safe_load(environment.get_template("ran/oai/config.yaml.j2").render(component=component))
 
 
+def _render_oai_values(tmp_path, radio):
+    # Upstream IFRAN template stub: the multus part as IFRAN renders it for the interface on the USRP VLAN
+    upstream = tmp_path / "ran" / "oai" / "oai-gnb"
+    upstream.mkdir(parents=True)
+    (upstream / "values.yaml.j2").write_text(
+        "multus:\n  enabled: true\n  interfaces:\n"
+        '    - name: "usrp"\n      hostInterface: "r2lab_usrp"\n      ipAdd: "192.168.235.120"\n'
+        '      netmask: "24"\n      enabled: true\n      type: macvlan\n'
+    )
+    filters = pytest.importorskip("ansible.plugins.filter.core").FilterModule().filters()
+    assets = Path(emulation.__file__).parent / "assets"
+    environment = jinja2.Environment(  # noqa: S701 - YAML, as Ansible renders it
+        loader=jinja2.FileSystemLoader([str(assets), str(tmp_path)]), trim_blocks=True, undefined=jinja2.StrictUndefined
+    )
+    environment.filters.update(filters)
+    component = {
+        "type": "gnb",
+        "node_name": "sopnode-f1",
+        "extra_env_vars": {},
+        "derived_radio_config": {"radio": radio},
+    }
+    return yaml.safe_load(environment.get_template("ran/oai/values.yaml.j2").render(component=component))
+
+
+def test_oai_values_route_the_n3xx_management_subnet_on_the_usrp_vlan(tmp_path):
+    """The N3xx answers the UHD discovery from its SFP+ address: the pod reaches 192.168.3.0/24 without NAT."""
+    (interface,) = _render_oai_values(tmp_path, "n3xx")["multus"]["interfaces"]
+    assert interface["routes"] == [{"dst": "192.168.3.0/24"}]
+    assert interface["hostInterface"] == "r2lab_usrp"
+
+
+def test_oai_values_no_route_for_other_radios(tmp_path):
+    (interface,) = _render_oai_values(tmp_path, "x3xx")["multus"]["interfaces"]
+    assert "routes" not in interface
+
+
 def test_oai_config_renders_rfsimulator_as_a_list(tmp_path):
     channel = emulation.rfsim_channel(2)
     config = _render_oai_config(tmp_path, channel)
