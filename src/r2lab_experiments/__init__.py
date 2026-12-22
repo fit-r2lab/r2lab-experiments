@@ -53,6 +53,7 @@ DURANTA_IMAGES_REPOSITORY = "ghcr.io/fit-r2lab/oai-gnb-fhi72-csi"
 DURANTA_IMAGES_BUILDS = {
     "2026.w49": "a9499e62f15995c49037236f20cf42673e3a8d82",
     "2026.w50": "5fcd25bff7c36bbfe1a0eaf54645c190b337fead",
+    "2026.w51": "3ba91d84b1a0c66ff37aa3adfec515b661f39898",
 }
 # The same 7.2 build without CSI logger (OAI patches and DPDK of duranta-images): NADOR gives it to the 7.2 radios that
 # do not log CSI (the image without "-csi", same tag), and name_oai_fhi72_csi_images its CSI image to the others.
