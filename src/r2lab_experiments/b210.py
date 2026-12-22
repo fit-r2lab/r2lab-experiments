@@ -11,7 +11,8 @@ provisioner for the miniPCs: the deployment model declares the miniPC as an alre
 the R2Lab gateway (as the R2Lab provisioner of IFRAN does for the UEs), and the B210 as an already provisioned RU
 without provisioner. This module does what IFRAN does not:
 
-- ``prepare_b210_node`` restarts the miniPC and its B210 (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
+- ``prepare_b210_node`` restarts the miniPC and its B210 (or only the miniPC, its B210 left off, for the other miniPC
+  when it runs the monitoring) (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
   waits for SSH and for the B210 on the USB bus, then checks that the CPU has AVX2 (OAI's minimum on x86_64), that
   the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts and without
   Docker, and what IFRAN's Kubernetes roles left of a previous run on its disk, cleanup cell run or not (the miniPCs
@@ -194,10 +195,13 @@ async def wait_b210(
 
 
 async def prepare_b210_node(
-    slice_name: str, node: str, *, user: str = "root", off_seconds: float = 20, quiet: bool = True
+    slice_name: str, node: str, *, user: str = "root", off_seconds: float = 20, b210: bool = True, quiet: bool = True
 ) -> dict[str, Any]:
     """
     Restart the miniPC and its B210, then check the node.
+
+    With ``b210=False`` (the other miniPC, a worker without radio, such as the monitoring node), its B210 is left
+    powered off and not waited for (``b210`` is None in the result): the rest is the same.
 
     Both are powered off (a node left on keeps the processes of a previous run, such as a gNB still transmitting), the
     miniPC is powered on and answers SSH, then the B210 is powered on and the node waits for it on its USB bus (the
@@ -214,9 +218,10 @@ async def prepare_b210_node(
     await asyncio.sleep(off_seconds)
     output += await power_b210_node(slice_name, node, on=True)
     output += await wait_ssh(slice_name, node, user=user)
-    output += await power_b210_node(slice_name, usrp, on=True)
+    if b210:
+        output += await power_b210_node(slice_name, usrp, on=True)
     if not quiet:
-        print(f"{node}, {usrp}: power off, on\n{output}")
+        print(f"{node}, {usrp}: power off, {'on' if b210 else f'on ({usrp} left off)'}\n{output}")
 
     async def run(command: str) -> str:
         return (await _run(node_command(slice_name, node, command, user=user), 60)).strip()
@@ -257,7 +262,7 @@ async def prepare_b210_node(
         "cpu": cpu.splitlines()[0],
         "os": os_release,
         "python": ".".join(map(str, version)),
-        "b210": await wait_b210(slice_name, node, user=user),
+        "b210": await wait_b210(slice_name, node, user=user) if b210 else None,
         "kubernetes_leftover": leftover.split(),
     }
 

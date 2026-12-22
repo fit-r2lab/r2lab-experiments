@@ -101,6 +101,19 @@ def test_prepare_b210_node(monkeypatch):
     assert calls.count(b210.USB_DEVICES) == 3
 
 
+def test_prepare_node_without_b210(monkeypatch):
+    # the other miniPC, a worker for the monitoring: its B210 powered off and left off, not waited for on USB
+    calls = fake_node(monkeypatch, usb=(NO_B210,))
+    found = asyncio.run(b210.prepare_b210_node("slice", "pc01", b210=False))
+    assert found["b210"] is None and found["kubernetes_leftover"] == []
+    assert [call for call in calls if call.startswith("rhubarbe pdu") and "status" not in call] == [
+        "rhubarbe pdu off usrp01",
+        "rhubarbe pdu off pc01",
+        "rhubarbe pdu on pc01",
+    ]
+    assert b210.USB_DEVICES not in calls
+
+
 def test_prepare_b210_node_checks(monkeypatch):
     # 2026-12-21: usrp01 off, the bus of pc01 shows no B210
     fake_node(monkeypatch, usb=(NO_B210,))

@@ -19,14 +19,14 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
-| `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, no monitoring | USRP B210 (USB 3) | – |
+| `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on the other miniPC | USRP B210 (USB 3) | – |
 | `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
 | `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ci-oai` | CI test of a duranta-images build: OAI gNB, then OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | AW2S Jaguar, then benetel1, benetel2 | F1, du01 → du02 |
 | `notebooks/emulation` | Emulated on VMs: OAI gNB (RF simulator), OCUDU gNB (ZeroMQ) or UERANSIM; Open5GS, OAI or free5gc core | – (simulated UEs) | – |
 
-Each notebook with monitoring (all but `oai-b210`) has its monitoring profile (`monitoring.yaml`), the Prometheus
+Each notebook with monitoring (optional in `oai-b210`) has its monitoring profile (`monitoring.yaml`), the Prometheus
 queries of its experiments (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
 
 Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
@@ -85,7 +85,8 @@ one is reserved by someone else. Only the RAN nodes are servers
 RIC and the monitoring run on VMs (BI), destroyed by the last cell of each notebook, which also powers off the RUs and
 the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reservations of the notebook, made or kept.
 `oai-b210` is the exception: the whole network runs on the R2Lab miniPC of the B210 (pc01 or pc02), which neither the
-VMs nor the SophiaNode servers reach (R2Lab control network, behind the R2Lab gateway).
+VMs nor the SophiaNode servers reach (R2Lab control network, behind the R2Lab gateway); its optional monitoring runs on
+the other miniPC, a worker of the cluster, without CSI (too little disk on the miniPCs).
 
 ## What `r2lab_experiments` provides, until IFRAN has it
 
@@ -111,8 +112,9 @@ VMs nor the SophiaNode servers reach (R2Lab control network, behind the R2Lab ga
 
 - `r2lab_experiments.b210`: the R2Lab miniPCs with a USRP B210 (pc01, pc02), on which the `oai-b210` notebook runs
   the whole network, and that IFRAN cannot prepare (no provisioner, no B210 in the R2Lab radio API): restart of the
-  miniPC and its B210 (`rhubarbe pdu`, two outlets), checks of the node (AVX2, Debian-based OS, Python accepted by
-  ansible-core, B210 on the USB bus, Kubernetes node left by a previous run on its disk), and the cells of the OAI B210
+  miniPC and its B210 (`rhubarbe pdu`, two outlets; the B210 left off on the other miniPC, worker of the optional
+  monitoring), checks of the node (AVX2, Debian-based OS, Python accepted by ansible-core, no Docker, B210 on the USB
+  bus, what IFRAN's Kubernetes roles left of a previous run on its disk), and the cells of the OAI B210
   band n78 configurations (24 and 106 PRB) as IFRAN metamodel and advanced configuration.
 
 - `r2lab_experiments.outputs.record_outputs`: saves with each run what the notebook prints and the figures it shows
