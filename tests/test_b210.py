@@ -252,6 +252,8 @@ def test_pin_calico_to_node_ip(monkeypatch):
         b210.CALICO_ROLLOUT,
         b210.NODE_ADDRESSES,
     ]
+    # the default of the operator (firstFound) removed: two methods leave it Degraded, on first-found
+    assert '"nodeAddressAutodetectionV4":{"firstFound":null,"kubernetes":"NodeInternalIP"}' in b210.CALICO_NODE_IP
     # fit01 left on another interface by Calico
     fake(["kubernetes-internal-ip"], "pc01 192.168.3.91 192.168.3.91/24\nfit01 192.168.3.1 192.168.2.1/24\n")
     with pytest.raises(RuntimeError, match=r"'fit01': \('192\.168\.3\.1', '192\.168\.2\.1'\)"):

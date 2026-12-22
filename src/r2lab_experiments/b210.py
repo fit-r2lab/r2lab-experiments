@@ -351,11 +351,13 @@ async def power_off_fit_node(slice_name: str, node: str) -> str:
 
 # Calico of IFRAN 0.0.7 (its Installation sets no nodeAddressAutodetectionV4) takes the first address found on each node
 # for its VXLAN tunnels; fit01 has several interfaces up (2026-12-22). The kubelet address (InternalIP), that of the
-# default route on the R2Lab control network, is the one that the nodes reach each other on.
+# default route on the R2Lab control network, is the one that the nodes reach each other on. The operator wrote its
+# default (firstFound: true) in the Installation, and refuses two methods (2026-12-22: "no more than one node address
+# autodetection method can be specified per-family", Degraded, first-found kept): the patch removes it (null).
 KUBECONFIG = "--kubeconfig /etc/kubernetes/admin.conf"
 CALICO_NODE_IP = (
-    f"kubectl {KUBECONFIG} patch installation default --type merge "
-    """-p '{"spec":{"calicoNetwork":{"nodeAddressAutodetectionV4":{"kubernetes":"NodeInternalIP"}}}}'"""
+    f"kubectl {KUBECONFIG} patch installation default --type merge -p "
+    """'{"spec":{"calicoNetwork":{"nodeAddressAutodetectionV4":{"firstFound":null,"kubernetes":"NodeInternalIP"}}}}'"""
 )
 CALICO_DETECTION = (
     f"kubectl {KUBECONFIG} -n calico-system get daemonset calico-node -o jsonpath="
