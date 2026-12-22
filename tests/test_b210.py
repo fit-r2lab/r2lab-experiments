@@ -64,7 +64,7 @@ def fake_node(
             b210.OS_RELEASE: os_release,
             b210.PYTHON_VERSION: python,
             b210.KUBERNETES_LEFTOVER: leftover,
-            b210.DOCKER_PACKAGES: docker,
+            b210.DOCKER_LEFTOVER: docker,
         }.get(command, "")
 
     async def sleep(_):
@@ -114,6 +114,30 @@ def test_prepare_node_without_b210(monkeypatch):
     assert b210.USB_DEVICES not in calls
 
 
+def test_prepare_node_removes_docker(monkeypatch):
+    # 2026-12-21: pc02 kept the Docker of its demo-oai.py setup: purged, with its images, before the leftovers are
+    # looked for (the /var/lib/containerd of containerd.io is one, for IFRAN's remove action)
+    calls = fake_node(monkeypatch, docker="containerd.io\ndocker-ce\n/var/lib/docker\n")
+    found = asyncio.run(b210.prepare_b210_node("slice", "pc01"))
+    assert found["docker_removed"] == ["containerd.io", "docker-ce", "/var/lib/docker"]
+    purge = b210.docker_purge_command(["containerd.io", "docker-ce"])
+    assert purge.endswith("purge -y containerd.io docker-ce && rm -rf /var/lib/docker /etc/docker")
+    assert "autoremove" not in purge
+    assert calls.index(b210.DOCKER_LEFTOVER) < calls.index(purge) < calls.index(b210.KUBERNETES_LEFTOVER)
+    # 2026-12-22: Docker purged by hand on pc02, its images left: only them deleted
+    calls = fake_node(monkeypatch, docker="/var/lib/docker\n")
+    assert asyncio.run(b210.prepare_b210_node("slice", "pc01"))["docker_removed"] == ["/var/lib/docker"]
+    assert "rm -rf /var/lib/docker /etc/docker" in calls
+    # the other miniPC (monitoring, b210=False) too
+    calls = fake_node(monkeypatch, docker="docker-ce\n")
+    found = asyncio.run(b210.prepare_b210_node("slice", "pc01", b210=False))
+    assert found["docker_removed"] == ["docker-ce"] and b210.docker_purge_command(["docker-ce"]) in calls
+    # no Docker: nothing run
+    calls = fake_node(monkeypatch)
+    assert asyncio.run(b210.prepare_b210_node("slice", "pc01"))["docker_removed"] == []
+    assert not any("rm -rf" in call for call in calls)
+
+
 def test_prepare_b210_node_checks(monkeypatch):
     # 2026-12-21: usrp01 off, the bus of pc01 shows no B210
     fake_node(monkeypatch, usb=(NO_B210,))
@@ -128,10 +152,6 @@ def test_prepare_b210_node_checks(monkeypatch):
         asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     fake_node(monkeypatch, python="")
     with pytest.raises(RuntimeError, match=r"Python none \(''\)"):
-        asyncio.run(b210.prepare_b210_node("slice", "pc01"))
-    # 2026-12-21: pc02 kept the Docker of its demo-oai.py setup
-    fake_node(monkeypatch, docker="containerd.io\ndocker-ce\n")
-    with pytest.raises(RuntimeError, match=r"pc01: Docker installed \(containerd\.io docker-ce\)"):
         asyncio.run(b210.prepare_b210_node("slice", "pc01"))
     # a clean node (after IFRAN's remove action): nothing left
     fake_node(monkeypatch)
@@ -181,6 +201,19 @@ def test_power_fails_when_the_state_is_not_reached(monkeypatch):
     with pytest.raises(RuntimeError, match=r"usrp02: not OFF after rhubarbe pdu off\nNot booked"):
         asyncio.run(b210.power_b210_node("slice", "usrp02", on=False, checks=3))
     assert calls.count("rhubarbe pdu status usrp02") == 3
+
+
+def test_remove_run_files(monkeypatch):
+    calls = []
+
+    async def run(args, timeout):
+        calls.append(args)
+        return "4.0K\t/root/helm-charts\n52M\t/var/log/pods\n"
+
+    monkeypatch.setattr(b210, "_run", run)
+    assert "/var/log/pods" in asyncio.run(b210.remove_run_files("slice", "pc01"))
+    assert calls[-1][-2:] == ["root@pc01", b210.REMOVE_RUN_FILES]
+    assert "rm -rf ~/helm-charts /var/lib/nador /var/log/pods;" in b210.REMOVE_RUN_FILES
 
 
 def test_performance_governor(monkeypatch):

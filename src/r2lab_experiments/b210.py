@@ -14,9 +14,9 @@ without provisioner. This module does what IFRAN does not:
 - ``prepare_b210_node`` restarts the miniPC and its B210 (or only the miniPC, its B210 left off, for the other miniPC
   when it runs the monitoring) (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
   waits for SSH and for the B210 on the USB bus, then checks that the CPU has AVX2 (OAI's minimum on x86_64), that
-  the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts and without
-  Docker, and what IFRAN's Kubernetes roles left of a previous run on its disk, cleanup cell run or not (the miniPCs
-  are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
+  the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts, purges the Docker
+  of the former demo-oai.py setup, and finds what IFRAN's Kubernetes roles left of a previous run on its disk, cleanup
+  cell run or not (the miniPCs are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
 - ``B210_CELLS``: the cells of the OAI B210 band n78 configurations (targets/PROJECTS/GENERIC-NR-5GC/CONF of
   openairinterface5g: ``gnb.sa.band78.fr1.24PRB.usrpb210.conf`` and ``gnb.sa.band78.fr1.106PRB.usrpb210.conf``), as
   IFRAN metamodel and advanced configuration: IFRAN derives the same carrier and initial BWPs from them.
@@ -100,18 +100,50 @@ PYTHON_VERSION = "/usr/bin/python3 -c 'import sys; print(*sys.version_info[:2])'
 # Any of them means a previous run whose cleanup cell did not run, or a stage that failed halfway (a kubeadm init that
 # left its manifests, a prepare without create), which the next deployment would trip over.
 KUBERNETES_LEFTOVER = (
-    "for p in /etc/kubernetes /var/lib/kubelet /etc/containerd /etc/cni /etc/apt/sources.list.d/kubernetes.sources "
-    "/etc/apt/sources.list.d/kubernetes.list; do [ -e $p ] && echo $p; done; command -v kubeadm; true"
+    "for p in /etc/kubernetes /var/lib/kubelet /etc/containerd /var/lib/containerd /etc/cni "
+    "/etc/apt/sources.list.d/kubernetes.sources /etc/apt/sources.list.d/kubernetes.list; "
+    "do [ -e $p ] && echo $p; done; command -v kubeadm; true"
 )
-# Docker packages: IFRAN installs the containerd of Ubuntu, which conflicts with containerd.io of Docker (apt removes
-# docker-ce with it), and its remove role stops containerd and deletes /etc/containerd and /var/lib/containerd
-DOCKER_PACKAGES = (
-    "dpkg-query -W -f='${Package} ${Status}\\n' docker-ce containerd.io 2>/dev/null | "
-    "awk '/install ok installed/ {print $1}'; true"
+# Docker of the former demo-oai.py (SLICES) setup of the miniPCs: IFRAN installs the containerd of Ubuntu, which
+# conflicts with containerd.io of Docker, and its remove role stops containerd and deletes /var/lib/containerd. The
+# installed packages are printed, then /var/lib/docker when it is left (images of Docker, kept by apt purge).
+DOCKER_PACKAGE_NAMES = (
+    "docker-ce",
+    "docker-ce-cli",
+    "docker-ce-rootless-extras",
+    "docker-buildx-plugin",
+    "docker-compose-plugin",
+    "containerd.io",
 )
+DOCKER_LEFTOVER = (
+    f"dpkg-query -W -f='${{Package}} ${{Status}}\\n' {' '.join(DOCKER_PACKAGE_NAMES)} 2>/dev/null | "
+    "awk '/install ok installed/ {print $1}'; [ -e /var/lib/docker ] && echo /var/lib/docker; true"
+)
+
+
+def docker_purge_command(packages: list[str]) -> str:
+    """
+    Purge the Docker packages found on the node and delete what apt keeps (/var/lib/docker: images and containers;
+    /etc/docker), without apt-get autoremove, which would remove more than Docker (on pc02, 2026-12-22: the 5.15
+    kernel left by Ubuntu 20.04). /var/lib/containerd, that containerd.io also used, is a Kubernetes leftover that
+    IFRAN's remove action deletes. Waits for the dpkg lock of a node that has just booted (unattended upgrades).
+    """
+    purge = (
+        f"DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y {' '.join(packages)} && "
+        if packages
+        else ""
+    )
+    return f"{purge}rm -rf /var/lib/docker /etc/docker"
+
+
 # CPU frequency governor of every core set to performance, as IFRAN's examples/b210 does with cpufrequtils (from
 # https://kb.ettus.com/USRP_Host_Performance_Tuning_Tips_and_Tricks), through sysfs: no package to install. Prints the
 # governors afterwards; nothing when the kernel has no cpufreq driver.
+# Files of a run that IFRAN's remove action leaves on the node: the charts rendered by IFRAN (~/helm-charts, on the
+# control-plane node) and NADOR (/var/lib/nador), and the pod logs (/var/log/pods, kept by kubeadm reset, which grow
+# from run to run). Their size is printed, then they are deleted.
+RUN_FILES = ("~/helm-charts", "/var/lib/nador", "/var/log/pods")
+REMOVE_RUN_FILES = f"du -sh {' '.join(RUN_FILES)} 2>/dev/null; rm -rf {' '.join(RUN_FILES)}; true"
 PERFORMANCE_GOVERNOR = (
     "for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do [ -w $g ] && echo performance > $g; done; "
     "cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null | sort | uniq -c; true"
@@ -209,8 +241,9 @@ async def prepare_b210_node(
     when the B210 does not show on the USB bus. Returns the CPU model, the OS, the B210 seen on the bus and what IFRAN's
     Kubernetes roles left of a previous run (``kubernetes_leftover``: paths and kubeadm, empty on a clean node), which
     IFRAN's remove action must delete before the deployment: the cleanup cell of the previous run may not have run.
-    Also raises when the Python of the node is older than the installed ansible-core accepts on its targets, and when
-    Docker is installed.
+    Also raises when the Python of the node is older than the installed ansible-core accepts on its targets. Docker,
+    left by the former demo-oai.py setup of the miniPCs, is purged with its images (``docker_removed``: its packages
+    and /var/lib/docker, empty when there was none), before the leftovers are looked for.
     """
     usrp = B210_USRPS[node]
     output = await power_b210_node(slice_name, usrp, on=False)
@@ -229,8 +262,6 @@ async def prepare_b210_node(
     cpu = await run(CPU_INFO)
     os_release = await run(OS_RELEASE)
     python = await run(PYTHON_VERSION)
-    leftover = await run(KUBERNETES_LEFTOVER)
-    docker = await run(DOCKER_PACKAGES)
     # OAI needs AVX2 on x86_64 (doc/system_requirements.md), and its images are built with -march=native of the
     # build host: a CPU without AVX2 stops the gNB with "Illegal instruction"
     if "avx2" not in cpu.split():
@@ -249,22 +280,32 @@ async def prepare_b210_node(
             f"{node}: Python {found} for Ansible, ansible-core needs {'.'.join(map(str, _PY_MIN))} or newer on the "
             f"node ({os_release.splitlines()[0]}): IFRAN's roles cannot run there"
         )
-    # 2026-12-21: pc02 still had the Docker of its former demo-oai.py (SLICES) setup
+    # 2026-12-21: pc02 still had the Docker of its former demo-oai.py (SLICES) setup: purged, its images deleted
+    docker = (await run(DOCKER_LEFTOVER)).split()
     if docker:
-        packages = " ".join(docker.split())
-        raise RuntimeError(
-            f"{node}: Docker installed ({packages}), which IFRAN's containerd conflicts with: remove it on the node "
-            "with apt-get purge -y docker-ce docker-ce-cli docker-ce-rootless-extras docker-buildx-plugin "
-            "docker-compose-plugin containerd.io && apt-get autoremove -y"
-        )
+        packages = [name for name in docker if name in DOCKER_PACKAGE_NAMES]
+        purged = await _run(node_command(slice_name, node, docker_purge_command(packages), user=user), 900)
+        if not quiet:
+            print(f"{node}: Docker removed ({' '.join(docker)})\n{purged}")
+    # after the Docker removal: the /var/lib/containerd of containerd.io is left to IFRAN's remove action
+    leftover = await run(KUBERNETES_LEFTOVER)
     return {
         "node": node,
         "cpu": cpu.splitlines()[0],
         "os": os_release,
         "python": ".".join(map(str, version)),
         "b210": await wait_b210(slice_name, node, user=user) if b210 else None,
+        "docker_removed": docker,
         "kubernetes_leftover": leftover.split(),
     }
+
+
+async def remove_run_files(slice_name: str, node: str, *, user: str = "root") -> str:
+    """
+    Delete the files of a run that IFRAN's remove action leaves (``RUN_FILES``); returns their sizes before. Call it
+    once Kubernetes is removed from the node: the kubelet writes the pod logs.
+    """
+    return await _run(node_command(slice_name, node, REMOVE_RUN_FILES, user=user), 120)
 
 
 async def set_performance_governor(slice_name: str, node: str, *, user: str = "root") -> str:

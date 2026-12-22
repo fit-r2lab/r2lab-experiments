@@ -113,8 +113,10 @@ the other miniPC, a worker of the cluster, without CSI (too little disk on the m
 - `r2lab_experiments.b210`: the R2Lab miniPCs with a USRP B210 (pc01, pc02), on which the `oai-b210` notebook runs
   the whole network, and that IFRAN cannot prepare (no provisioner, no B210 in the R2Lab radio API): restart of the
   miniPC and its B210 (`rhubarbe pdu`, two outlets; the B210 left off on the other miniPC, worker of the optional
-  monitoring), checks of the node (AVX2, Debian-based OS, Python accepted by ansible-core, no Docker, B210 on the USB
-  bus, what IFRAN's Kubernetes roles left of a previous run on its disk), and the cells of the OAI B210
+  monitoring), checks of the node (AVX2, Debian-based OS, Python accepted by ansible-core, B210 on the USB
+  bus, what IFRAN's Kubernetes roles left of a previous run on its disk), removal of the Docker of the former
+  demo-oai.py setup with its images and of the files of a run that IFRAN's remove action leaves (rendered charts,
+  pod logs), and the cells of the OAI B210
   band n78 configurations (24 and 106 PRB) as IFRAN metamodel and advanced configuration.
 
 - `r2lab_experiments.outputs.record_outputs`: saves with each run what the notebook prints and the figures it shows
