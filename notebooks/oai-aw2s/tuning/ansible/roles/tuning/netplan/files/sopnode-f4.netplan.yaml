@@ -18,8 +18,8 @@ network:
       id: 3010
       link: rrus
       dhcp4: true
-      # the R2Lab N300/N320 have fixed addresses (N300 192.168.3.151, N320 192.168.3.152) on this VLAN, outside the
-      # subnet its DHCP gives (192.168.235.0/24): on-link route, the N3xx answer on the same VLAN
+      # the R2Lab N300/N320 have fixed management addresses (N300 192.168.3.151, N320 192.168.3.152) on this VLAN,
+      # outside the subnet its DHCP gives (192.168.235.0/24, also that of their SFP+ data ports): on-link route
       routes:
         - to: 192.168.3.0/24
           scope: link
