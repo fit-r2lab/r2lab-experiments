@@ -19,6 +19,7 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
+| `notebooks/oai-n3xx` | OAI gNB on a sopnode server (`RAN_NODE`), CSI | USRP N320 or N300 (`N3XX_USRP`, 10 Gbit/s SFP+) | – |
 | `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on a fit node | USRP B210 (USB 3) | – |
 | `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
 | `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
