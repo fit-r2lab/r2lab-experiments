@@ -11,12 +11,14 @@ provisioner for the miniPCs: the deployment model declares the miniPC as an alre
 the R2Lab gateway (as the R2Lab provisioner of IFRAN does for the UEs), and the B210 as an already provisioned RU
 without provisioner. This module does what IFRAN does not:
 
-- ``prepare_b210_node`` restarts the miniPC and its B210 (or only the miniPC, its B210 left off, for the other miniPC
-  when it runs the monitoring) (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
+- ``prepare_b210_node`` restarts the miniPC and its B210 (or only the miniPC, its B210 left off, for a miniPC worker
+  without radio) (two PDU outlets) with ``rhubarbe pdu`` (R2Lab gateway),
   waits for SSH and for the B210 on the USB bus, then checks that the CPU has AVX2 (OAI's minimum on x86_64), that
   the OS is Debian-based (IFRAN's Kubernetes role uses apt) with a Python that ansible-core accepts, purges the Docker
   of the former demo-oai.py setup, and finds what IFRAN's Kubernetes roles left of a previous run on its disk, cleanup
   cell run or not (the miniPCs are not reimaged: the notebook removes it with IFRAN's ``remove`` action);
+- ``load_fit_node`` loads an Ubuntu image on a fit node of R2Lab, a worker without radio (the monitoring node), so
+  that the miniPCs stay free for their B210;
 - ``B210_CELLS``: the cells of the OAI B210 band n78 configurations (targets/PROJECTS/GENERIC-NR-5GC/CONF of
   openairinterface5g: ``gnb.sa.band78.fr1.24PRB.usrpb210.conf`` and ``gnb.sa.band78.fr1.106PRB.usrpb210.conf``), as
   IFRAN metamodel and advanced configuration: IFRAN derives the same carrier and initial BWPs from them.
@@ -24,6 +26,7 @@ without provisioner. This module does what IFRAN does not:
 
 import asyncio
 import re
+import shlex
 import time
 from typing import Any
 
@@ -226,13 +229,35 @@ async def wait_b210(
         await asyncio.sleep(period)
 
 
+def check_os_python(node: str, os_release: str, python: str) -> str:
+    """
+    Raise when the OS of the node (``OS_RELEASE``) is not Debian-based (IFRAN installs Kubernetes with apt) or when its
+    Python (``PYTHON_VERSION``) is older than the installed ansible-core accepts on its targets; returns its version.
+    """
+    if not re.search(r"\b(debian|ubuntu)\b", os_release):
+        raise RuntimeError(f"{node}: OS not Debian-based ({os_release}): IFRAN installs Kubernetes with apt")
+    # The modules of the installed ansible-core refuse an older Python on the node, and IFRAN's roles hide it
+    # (2026-12-21: ansible-core 2.21.4 needs 3.9, pc01 had Ubuntu 20.04 and Python 3.8.10: the k8s remove role
+    # failed on "object of type 'dict' has no attribute 'rc'")
+    from ansible.module_utils.basic import _PY_MIN
+
+    version = tuple(int(part) for part in python.split()) if re.fullmatch(r"\d+ \d+", python) else None
+    if version is None or version < _PY_MIN:
+        found = ".".join(map(str, version)) if version else f"none ({python!r})"
+        raise RuntimeError(
+            f"{node}: Python {found} for Ansible, ansible-core needs {'.'.join(map(str, _PY_MIN))} or newer on the "
+            f"node ({os_release.splitlines()[0]}): IFRAN's roles cannot run there"
+        )
+    return ".".join(map(str, version))
+
+
 async def prepare_b210_node(
     slice_name: str, node: str, *, user: str = "root", off_seconds: float = 20, b210: bool = True, quiet: bool = True
 ) -> dict[str, Any]:
     """
     Restart the miniPC and its B210, then check the node.
 
-    With ``b210=False`` (the other miniPC, a worker without radio, such as the monitoring node), its B210 is left
+    With ``b210=False`` (a miniPC used as a worker without radio), its B210 is left
     powered off and not waited for (``b210`` is None in the result): the rest is the same.
 
     Both are powered off (a node left on keeps the processes of a previous run, such as a gNB still transmitting), the
@@ -266,20 +291,7 @@ async def prepare_b210_node(
     # build host: a CPU without AVX2 stops the gNB with "Illegal instruction"
     if "avx2" not in cpu.split():
         raise RuntimeError(f"{node}: CPU without AVX2 ({cpu.splitlines()[0]}): OAI needs AVX2")
-    if not re.search(r"\b(debian|ubuntu)\b", os_release):
-        raise RuntimeError(f"{node}: OS not Debian-based ({os_release}): IFRAN installs Kubernetes with apt")
-    # The modules of the installed ansible-core refuse an older Python on the node, and IFRAN's roles hide it
-    # (2026-12-21: ansible-core 2.21.4 needs 3.9, pc01 had Ubuntu 20.04 and Python 3.8.10: the k8s remove role
-    # failed on "object of type 'dict' has no attribute 'rc'")
-    from ansible.module_utils.basic import _PY_MIN
-
-    version = tuple(int(part) for part in python.split()) if re.fullmatch(r"\d+ \d+", python) else None
-    if version is None or version < _PY_MIN:
-        found = ".".join(map(str, version)) if version else f"none ({python!r})"
-        raise RuntimeError(
-            f"{node}: Python {found} for Ansible, ansible-core needs {'.'.join(map(str, _PY_MIN))} or newer on the "
-            f"node ({os_release.splitlines()[0]}): IFRAN's roles cannot run there"
-        )
+    version = check_os_python(node, os_release, python)
     # 2026-12-21: pc02 still had the Docker of its former demo-oai.py (SLICES) setup: purged, its images deleted
     docker = (await run(DOCKER_LEFTOVER)).split()
     if docker:
@@ -293,11 +305,108 @@ async def prepare_b210_node(
         "node": node,
         "cpu": cpu.splitlines()[0],
         "os": os_release,
-        "python": ".".join(map(str, version)),
+        "python": version,
         "b210": await wait_b210(slice_name, node, user=user) if b210 else None,
         "docker_removed": docker,
         "kubernetes_leftover": leftover.split(),
     }
+
+
+async def load_fit_node(
+    slice_name: str, node: str, *, image: str = "ubuntu-26", user: str = "root", quiet: bool = True
+) -> dict[str, Any]:
+    """
+    Load ``image`` on a fit node of R2Lab (``fit01``...), for a worker without radio such as the monitoring node: the
+    miniPCs stay free for their B210. The fit node is reimaged at each run (``rhubarbe load``, then ``rhubarbe wait``,
+    through the R2Lab gateway): nothing of a previous run is left there. Its OS and its Python are checked as on the
+    miniPCs (no AVX2 needed: no OAI there). Returns its CPU model, OS and Python. ``image``: Ubuntu without Docker
+    (ubuntu-26, Ubuntu 26.04). fit01 on 2026-12-22: 8 CPUs, 7 GB of memory, 197 GB of disk, default route on the
+    control network (192.168.3.1), as the miniPCs.
+    """
+    if not re.fullmatch(r"fit\d\d", node):
+        raise ValueError(f"{node}: not a fit node (fit01, fit02...)")
+    number = int(node[3:])
+    for command, timeout in (
+        (f"rhubarbe load -t 600 -i {shlex.quote(image)} {number}", 900),
+        (f"rhubarbe wait -t 60 {number}", 120),
+    ):
+        output = await _run(gateway_command(slice_name, command), timeout)
+        if not quiet:
+            print(f"{node}: {command}\n{output}")
+    await wait_ssh(slice_name, node, user=user)
+
+    async def run(command: str) -> str:
+        return (await _run(node_command(slice_name, node, command, user=user), 60)).strip()
+
+    cpu = await run(CPU_INFO)
+    os_release = await run(OS_RELEASE)
+    version = check_os_python(node, os_release, await run(PYTHON_VERSION))
+    return {"node": node, "image": image, "cpu": cpu.splitlines()[0], "os": os_release, "python": version}
+
+
+async def power_off_fit_node(slice_name: str, node: str) -> str:
+    """Power a fit node off (``rhubarbe off``, through the R2Lab gateway)."""
+    return await _run(gateway_command(slice_name, f"rhubarbe off {int(node[3:])}"), 120)
+
+
+# Calico of IFRAN 0.0.7 (its Installation sets no nodeAddressAutodetectionV4) takes the first address found on each node
+# for its VXLAN tunnels; fit01 has several interfaces up (2026-12-22). The kubelet address (InternalIP), that of the
+# default route on the R2Lab control network, is the one that the nodes reach each other on.
+KUBECONFIG = "--kubeconfig /etc/kubernetes/admin.conf"
+CALICO_NODE_IP = (
+    f"kubectl {KUBECONFIG} patch installation default --type merge "
+    """-p '{"spec":{"calicoNetwork":{"nodeAddressAutodetectionV4":{"kubernetes":"NodeInternalIP"}}}}'"""
+)
+CALICO_DETECTION = (
+    f"kubectl {KUBECONFIG} -n calico-system get daemonset calico-node -o jsonpath="
+    """'{.spec.template.spec.containers[0].env[?(@.name=="IP_AUTODETECTION_METHOD")].value}'"""
+)
+CALICO_ROLLOUT = f"kubectl {KUBECONFIG} -n calico-system rollout status daemonset/calico-node --timeout=300s"
+# Per node: its name, its kubelet address (InternalIP) and the address that Calico took (annotation of calico-node)
+NODE_ADDRESSES = (
+    f"kubectl {KUBECONFIG} get nodes -o jsonpath="
+    """'{range .items[*]}{.metadata.name} {.status.addresses[?(@.type=="InternalIP")].address} """
+    """{.metadata.annotations.projectcalico\\.org/IPv4Address}{"\\n"}{end}'"""
+)
+R2LAB_CONTROL_NETWORK = "192.168.3."
+
+
+async def pin_calico_to_node_ip(
+    slice_name: str, master: str, *, user: str = "root", timeout: float = 180, period: float = 5
+) -> dict[str, tuple[str, str]]:
+    """
+    Make Calico use the kubelet address (InternalIP) of each node, run on the control-plane node after IFRAN's
+    Kubernetes deployment, when the cluster has several nodes (the B210 miniPC and the fit node of the monitoring).
+    Waits until the Calico operator has applied it (``IP_AUTODETECTION_METHOD`` of calico-node) and calico-node runs
+    again on every node, then checks that the kubelet address and the Calico address of each node are the same, on the
+    R2Lab control network. Returns them per node; raises otherwise.
+    """
+
+    async def run(command: str, seconds: float = 60) -> str:
+        return (await _run(node_command(slice_name, master, command, user=user), seconds)).strip()
+
+    await run(CALICO_NODE_IP)
+    deadline = time.monotonic() + timeout
+    while (method := await run(CALICO_DETECTION)) != "kubernetes-internal-ip":
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"calico-node not reconfigured after {timeout} s: IP_AUTODETECTION_METHOD={method!r}")
+        await asyncio.sleep(period)
+    await run(CALICO_ROLLOUT, 360)
+    addresses = {}
+    for line in (await run(NODE_ADDRESSES)).splitlines():
+        name, internal, *calico = line.split()
+        addresses[name] = (internal, calico[0].split("/")[0] if calico else "")
+    wrong = {
+        name: pair
+        for name, pair in addresses.items()
+        if pair[0] != pair[1] or not pair[0].startswith(R2LAB_CONTROL_NETWORK)
+    }
+    if wrong or not addresses:
+        raise RuntimeError(
+            f"nodes whose kubelet and Calico addresses differ or are off {R2LAB_CONTROL_NETWORK}0/24: "
+            f"{wrong or addresses}"
+        )
+    return addresses
 
 
 async def remove_run_files(slice_name: str, node: str, *, user: str = "root") -> str:

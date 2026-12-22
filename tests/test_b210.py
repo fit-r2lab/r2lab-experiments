@@ -138,6 +138,22 @@ def test_prepare_node_removes_docker(monkeypatch):
     assert not any("rm -rf" in call for call in calls)
 
 
+def test_load_fit_node(monkeypatch):
+    # the monitoring node: fit01 reimaged with Ubuntu 26.04, then checked as the miniPCs (no AVX2: no OAI there)
+    calls = fake_node(monkeypatch, cpu=SANDY_BRIDGE, os_release="ubuntu 26.04\nlike: debian\n", python="3 14")
+    found = asyncio.run(b210.load_fit_node("slice", "fit01"))
+    assert found["python"] == "3.14" and found["image"] == "ubuntu-26" and "i7-2600" in found["cpu"]
+    assert calls[:3] == ["rhubarbe load -t 600 -i ubuntu-26 1", "rhubarbe wait -t 60 1", "uptime"]
+    fake_node(monkeypatch, python="3 8")
+    with pytest.raises(RuntimeError, match=r"fit02: Python 3\.8 for Ansible"):
+        asyncio.run(b210.load_fit_node("slice", "fit02"))
+    with pytest.raises(ValueError, match="not a fit node"):
+        asyncio.run(b210.load_fit_node("slice", "pc02"))
+    calls = fake_node(monkeypatch)
+    asyncio.run(b210.power_off_fit_node("slice", "fit12"))
+    assert calls == ["rhubarbe off 12"]
+
+
 def test_prepare_b210_node_checks(monkeypatch):
     # 2026-12-21: usrp01 off, the bus of pc01 shows no B210
     fake_node(monkeypatch, usb=(NO_B210,))
@@ -201,6 +217,48 @@ def test_power_fails_when_the_state_is_not_reached(monkeypatch):
     with pytest.raises(RuntimeError, match=r"usrp02: not OFF after rhubarbe pdu off\nNot booked"):
         asyncio.run(b210.power_b210_node("slice", "usrp02", on=False, checks=3))
     assert calls.count("rhubarbe pdu status usrp02") == 3
+
+
+def test_pin_calico_to_node_ip(monkeypatch):
+    def fake(detections, addresses):
+        calls = []
+        answers = iter(detections)
+
+        async def run(args, timeout):
+            command = args[-1]
+            calls.append(command)
+            if command == b210.CALICO_DETECTION:
+                return next(answers)
+            return addresses if command == b210.NODE_ADDRESSES else ""
+
+        async def sleep(_):
+            return None
+
+        monkeypatch.setattr(b210, "_run", run)
+        monkeypatch.setattr(b210.asyncio, "sleep", sleep)
+        return calls
+
+    # the operator applies the patch after a while; then each node has the same kubelet and Calico addresses
+    calls = fake(
+        ["first-found", "kubernetes-internal-ip"],
+        "pc01 192.168.3.91 192.168.3.91/24\nfit01 192.168.3.1 192.168.3.1/24\n",
+    )
+    found = asyncio.run(b210.pin_calico_to_node_ip("slice", "pc01"))
+    assert found == {"pc01": ("192.168.3.91", "192.168.3.91"), "fit01": ("192.168.3.1", "192.168.3.1")}
+    assert calls == [
+        b210.CALICO_NODE_IP,
+        b210.CALICO_DETECTION,
+        b210.CALICO_DETECTION,
+        b210.CALICO_ROLLOUT,
+        b210.NODE_ADDRESSES,
+    ]
+    # fit01 left on another interface by Calico
+    fake(["kubernetes-internal-ip"], "pc01 192.168.3.91 192.168.3.91/24\nfit01 192.168.3.1 192.168.2.1/24\n")
+    with pytest.raises(RuntimeError, match=r"'fit01': \('192\.168\.3\.1', '192\.168\.2\.1'\)"):
+        asyncio.run(b210.pin_calico_to_node_ip("slice", "pc01"))
+    fake(["first-found"] * 100, "")
+    with pytest.raises(RuntimeError, match="calico-node not reconfigured"):
+        asyncio.run(b210.pin_calico_to_node_ip("slice", "pc01", timeout=0))
 
 
 def test_remove_run_files(monkeypatch):

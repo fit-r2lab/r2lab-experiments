@@ -19,7 +19,7 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
-| `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on the other miniPC | USRP B210 (USB 3) | – |
+| `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on a fit node | USRP B210 (USB 3) | – |
 | `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
 | `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
@@ -86,7 +86,8 @@ RIC and the monitoring run on VMs (BI), destroyed by the last cell of each noteb
 the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reservations of the notebook, made or kept.
 `oai-b210` is the exception: the whole network runs on the R2Lab miniPC of the B210 (pc01 or pc02), which neither the
 VMs nor the SophiaNode servers reach (R2Lab control network, behind the R2Lab gateway); its optional monitoring runs on
-the other miniPC, a worker of the cluster, without CSI (too little disk on the miniPCs).
+a fit node reimaged at each run (fit01 by default), a worker of the cluster, without CSI (too little disk on the
+miniPCs): the other miniPC stays free for its B210.
 
 ## What `r2lab_experiments` provides, until IFRAN has it
 
@@ -112,8 +113,9 @@ the other miniPC, a worker of the cluster, without CSI (too little disk on the m
 
 - `r2lab_experiments.b210`: the R2Lab miniPCs with a USRP B210 (pc01, pc02), on which the `oai-b210` notebook runs
   the whole network, and that IFRAN cannot prepare (no provisioner, no B210 in the R2Lab radio API): restart of the
-  miniPC and its B210 (`rhubarbe pdu`, two outlets; the B210 left off on the other miniPC, worker of the optional
-  monitoring), checks of the node (AVX2, Debian-based OS, Python accepted by ansible-core, B210 on the USB
+  miniPC and its B210 (`rhubarbe pdu`, two outlets; or without its B210, for a miniPC worker without radio), loading of
+  the fit node of the optional monitoring (`rhubarbe load`) and Calico set to the kubelet address of each node (the
+  fit nodes have several interfaces up), checks of the node (AVX2, Debian-based OS, Python accepted by ansible-core, B210 on the USB
   bus, what IFRAN's Kubernetes roles left of a previous run on its disk), removal of the Docker of the former
   demo-oai.py setup with its images and of the files of a run that IFRAN's remove action leaves (rendered charts,
   pod logs), and the cells of the OAI B210
