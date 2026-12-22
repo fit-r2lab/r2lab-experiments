@@ -260,7 +260,7 @@ def test_remove_network_goes_on_after_a_failure(monkeypatch):
     ]
 
 
-def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None):
+def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None, derived_radio_config=None):
     # Upstream IFRAN template stub: the rfsimulator and channelmod sections as IFRAN renders them
     upstream = tmp_path / "ran" / "oai" / "oai-gnb"
     upstream.mkdir(parents=True)
@@ -272,6 +272,10 @@ def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None):
         "{% if component.advanced_config.channelmod %}\nchannelmod:\n"
         "{{ component.advanced_config.channelmod | to_nice_yaml(indent=2) | indent(2, True) }}\n{% endif %}\n"
         "log_config:\n  global_log_level: info\n"
+        # RU section of the upstream template: sdr_addrs from the radio derivation of IFRAN
+        "RUs:\n  - local_rf: yes\n"
+        "{% if component.derived_radio_config is defined and component.derived_radio_config.sdr_addrs %}\n"
+        "    sdr_addrs: {{ component.derived_radio_config.sdr_addrs }}\n{% endif %}\n"
     )
     filters = pytest.importorskip("ansible.plugins.filter.core").FilterModule().filters()
     tests = pytest.importorskip("ansible.plugins.test.core").TestModule().tests()
@@ -282,6 +286,8 @@ def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None):
     environment.filters.update(filters)
     environment.tests.update(tests)
     component = {"type": "gnb", "advanced_config": advanced_config, "extra_env_vars": extra_env_vars or {}}
+    if derived_radio_config is not None:
+        component["derived_radio_config"] = derived_radio_config
     return yaml.safe_load(environment.get_template("ran/oai/config.yaml.j2").render(component=component))
 
 
@@ -296,6 +302,29 @@ def test_oai_config_renders_rfsimulator_as_a_list(tmp_path):
 def test_oai_config_keeps_the_default_rfsimulator_list(tmp_path):
     config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None})
     assert config["rfsimulator"] == [{"serveraddr": "server", "serverport": 4043}]
+
+
+def test_oai_config_gives_the_n3xx_only_its_management_address(tmp_path):
+    """addr=<management address> sends the CHDR traffic to the RJ45 of the N3xx: mgmt_addr alone (2026-12-22)."""
+    derived = {"radio": "n3xx", "sdr_addrs": "addr=192.168.3.152,clock_source=internal,time_source=internal"}
+    config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None}, derived_radio_config=derived)
+    assert config["RUs"][0]["sdr_addrs"] == "mgmt_addr=192.168.3.152,clock_source=internal,time_source=internal"
+
+
+def test_oai_config_keeps_the_address_of_other_radios(tmp_path):
+    derived = {"radio": "x3xx", "sdr_addrs": "addr=192.168.40.2,clock_source=internal,time_source=internal"}
+    config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None}, derived_radio_config=derived)
+    assert config["RUs"][0]["sdr_addrs"] == derived["sdr_addrs"]
+
+
+def test_oai_config_n3xx_without_address_fails(tmp_path):
+    """An N3xx RU without address (IFRAN derives no sdr_addrs): the prepare step fails."""
+    with pytest.raises(jinja2.UndefinedError, match="n3xx_sdr_addrs"):
+        _render_oai_config(
+            tmp_path,
+            {"rfsimulator": None, "channelmod": None},
+            derived_radio_config={"radio": "n3xx", "sdr_addrs": None},
+        )
 
 
 def test_oai_config_with_csi_and_rfsimulator(tmp_path):

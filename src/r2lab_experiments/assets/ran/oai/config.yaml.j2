@@ -1,4 +1,4 @@
-{# The upstream OAI configuration, with two changes. #}
+{# The upstream OAI configuration, with three changes. #}
 {# 1. CSI logging (CSI_LOGGING_ENABLED=1, set by configure_csi): the logger needs periodic SRS (and CSI-RS), which the #}
 {# upstream template does not expose: the two lines are inserted as text after the single gNBs[0] min_rxtxtime line #}
 {# (a YAML round trip would rewrite values such as mcc 001 or gNB_ID 0x1). An unexpected configuration fails the #}
@@ -6,6 +6,10 @@
 {# 2. RF simulator: IFRAN models advanced_config.rfsimulator as a mapping and renders it as such, but OAI crashes #}
 {# (segmentation fault in rfsimulator_readconfig) unless the rfsimulator section is a list, one element per RU: #}
 {# a rendered mapping becomes a list of one element, as text too. #}
+{# 3. USRP N300/N320 (radio n3xx): IFRAN gives UHD the address of the RU as addr, the address of the data link. The #}
+{# R2Lab N3xx are declared with their fixed management address (RJ45), their data going through an SFP+ port whose #}
+{# address the device advertises at discovery: addr set to the management address sends the CHDR traffic to the RJ45 #}
+{# ("Connection refused" when the RFNoC graph is created), mgmt_addr alone works (2026-12-22, N320). #}
 {% set config %}{% include 'ran/oai/oai-' ~ component.type ~ '/config.yaml.j2' %}{% endset %}
 {% set csi_env = component.extra_env_vars or {} %}
 {% if csi_env.get('CSI_LOGGING_ENABLED') | string == '1' %}
@@ -17,6 +21,13 @@
 {% endif %}
 {% set config = config | regex_replace('^(    min_rxtxtime: [^\n]*)$', '\\1\n    do_SRS: periodic\n    do_CSIRS: 1', multiline=True) %}
 {% endif %}
+{% endif %}
+{% if (component.get('derived_radio_config') or {}).get('radio') == 'n3xx' %}
+{% if config is not search('(?m)^    sdr_addrs: addr=') %}
+{# Undefined variable on purpose: fail the prepare step instead of sending the data to the management port. #}
+{{ n3xx_sdr_addrs_injection_failed_sdr_addrs_addr_not_found }}
+{% endif %}
+{% set config = config | regex_replace('^(    sdr_addrs: )addr=', '\\1mgmt_addr=', multiline=True) %}
 {% endif %}
 {% set rf = namespace(lines=[], inside=false, first=false) %}
 {% for line in config.split('\n') %}
