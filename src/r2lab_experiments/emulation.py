@@ -5,6 +5,7 @@ The notebook deploys one of the three cores of IFRAN (OAI, Open5GS, free5gc) and
 OAI gNB with OAI NR UEs over the RF simulator, an OCUDU gNB with one srsUE over ZeroMQ, or UERANSIM (gNB and UEs).
 The scenarios are those of 5g_ansible (roles/scenarios): iperf (each UE in turn, or all at once), ping (each UE in
 turn, then all at once) and, with UERANSIM, the churn of the UEs (removed and deployed again, attach time measured).
+``remove_network`` removes the core, the RAN, the monitoring and the UEs, to deploy them again on the same VMs.
 """
 
 import copy
@@ -28,6 +29,8 @@ PING_SIZES = (56, 992)
 CHANNELS = ("awgn", "ideal")
 # Links of the AWGN channel: uplink (the gNB applies it, as in oai5g-rru), downlink (the UEs apply it) or both
 CHANNEL_LINKS = ("uplink", "downlink", "both")
+# Namespaces of Kubernetes itself, never cleared by remove_network
+SYSTEM_NAMESPACES = ("default", "kube-node-lease", "kube-public", "kube-system")
 RFSIM_PLOSS_DB = 0
 RFSIM_NOISE_POWER_DB = -30
 
@@ -92,12 +95,12 @@ def rfsim_channel(
     Advanced configuration of an OAI gNB for an AWGN channel on the uplink, as in oai5g-rru.
 
     The ``chanmod`` option of the gNB (server) applies the model ``rfsimu_channel_ue<n>`` to what it receives from its
-    n-th connected UE (n from 0), hence one model per UE. The rfsimulator section is a list (one element per RU):
-    the YAML configuration of OAI crashes the gNB (segmentation fault) when it is a mapping.
+    n-th connected UE (n from 0), hence one model per UE. IFRAN takes the rfsimulator section as a mapping, which
+    crashes OAI (segmentation fault): the OAI configuration template of r2lab-experiments renders it as a list.
     """
     models = [_awgn_model(f"rfsimu_channel_ue{index}", ploss_db, noise_power_db) for index in range(nb_ues)]
     return {
-        "rfsimulator": [{"serveraddr": "server", "serverport": 4043, "options": ["chanmod"], "modelname": "AWGN"}],
+        "rfsimulator": {"serveraddr": "server", "serverport": 4043, "options": ["chanmod"], "modelname": "AWGN"},
         "channelmod": {"max_chan": 10, "modellist": "modellist_rfsimu_1", "modellist_rfsimu_1": models},
     }
 
@@ -224,3 +227,69 @@ async def churn_cycle(ue: Any, clients: list[str], interface: str, timeout: int)
         "attach_s": round(attached - removed, 3),
         "error": error,
     }
+
+
+def network_namespaces(*steps: Any) -> list[str]:
+    """Kubernetes namespaces of the core, RAN, UE and monitoring components of ``steps`` (IFRAN or NADOR managers)."""
+    namespaces = set()
+    for step in steps:
+        model = step.deployment_model
+        components = [*model.core.components.values(), *model.ran.components.values(), *model.ues.values()]
+        monitoring = getattr(model, "monitoring", None)
+        if monitoring is not None:
+            components += monitoring.components.values()
+            namespaces.add(monitoring.namespace)
+        namespaces |= {component.namespace for component in components if getattr(component, "namespace", None)}
+    return sorted(namespaces - set(SYSTEM_NAMESPACES))
+
+
+def cleanup_command(namespaces: list[str], timeout: int = 300) -> list[str]:
+    """
+    Command of the control node that clears ``namespaces`` of the Helm releases left after a removal, then waits for
+    their pods to be deleted.
+
+    A release whose uninstall was interrupted keeps no deployed revision, and Helm then refuses to install it again
+    ("has no deployed releases", 2026-12-14, ``monitoring-controller``): each release is uninstalled whatever its
+    state, or its Helm records (secrets) are deleted if the uninstall fails.
+    """
+    script = (
+        "export KUBECONFIG=/etc/kubernetes/admin.conf; "
+        f"for ns in {' '.join(shlex.quote(namespace) for namespace in namespaces)}; do "
+        'for release in $(helm list -n "$ns" -a -q); do '
+        'echo "$ns/$release: $(helm status -n "$ns" "$release" 2>/dev/null | sed -n "s/^STATUS: //p")"; '
+        f'helm uninstall -n "$ns" "$release" --wait --timeout {timeout}s >/dev/null '
+        '|| kubectl delete secret -n "$ns" -l owner=helm,name="$release"; '
+        "done; "
+        f'kubectl wait --for=delete pod --all -n "$ns" --timeout={timeout}s >/dev/null 2>&1 || true; '
+        'echo "$ns: $(helm list -n "$ns" -a -q | wc -l) release(s), $(kubectl get pods -n "$ns" --no-headers '
+        '2>/dev/null | wc -l) pod(s) left"; '
+        "done"
+    )
+    return ["bash", "-c", script]
+
+
+async def remove_network(*steps: Any, timeout: int = 300) -> tuple[list[str], str]:
+    """
+    Remove the network deployed by ``steps`` (the last deployed first: UEs, monitoring, RAN, core), keeping the VMs
+    and Kubernetes; returns the errors of the removals and what the cleanup of the control node printed.
+
+    A failed removal does not stop the others: the cleanup of their namespaces (``cleanup_command``) removes what is
+    left, so that the core, the RAN, the monitoring and the UEs can be deployed again on the same VMs.
+    """
+    from ifran.deployment import ProvisioningManagement  # noqa: PLC0415 - heavy import, only when used
+
+    namespaces = network_namespaces(*steps)
+    errors = []
+    for step in steps:
+        try:
+            await step.remove(quiet=True)
+        except Exception as exc:  # noqa: BLE001 - the cleanup removes what is left
+            errors.append(f"{type(step).__name__}: {str(exc)[-300:]}")
+    nodes = ProvisioningManagement(preceding=steps[-1])
+    output = await nodes.run_node_command(
+        command=cleanup_command(namespaces, timeout),
+        nodes=[nodes.deployment_model.params.k8s.master_node],
+        become=True,
+        quiet=True,
+    )
+    return errors, output

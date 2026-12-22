@@ -1,6 +1,11 @@
 import asyncio
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
+import jinja2
 import pytest
 import yaml
 
@@ -138,8 +143,8 @@ def test_churn_cycle():
 
 def test_rfsim_channel():
     config = emulation.rfsim_channel(3)
-    assert config["rfsimulator"][0]["options"] == ["chanmod"]
-    assert config["rfsimulator"][0]["serveraddr"] == "server"
+    assert config["rfsimulator"]["options"] == ["chanmod"]
+    assert config["rfsimulator"]["serveraddr"] == "server"
     models = config["channelmod"]["modellist_rfsimu_1"]
     assert config["channelmod"]["modellist"] == "modellist_rfsimu_1"
     assert [model["model_name"] for model in models] == [
@@ -179,3 +184,123 @@ def test_ue_rfsim_channel():
 def test_check_choices_links():
     with pytest.raises(ValueError, match="CHANNEL_LINKS"):
         emulation.check_choices("oai", "oai", 3, "iperf", True, "awgn", "sidelink")
+
+
+def _step(name, calls, *, core=(), ran=(), ues=(), monitoring=None, fail=False):
+    def components(namespaces):
+        return {f"c{i}": SimpleNamespace(namespace=namespace) for i, namespace in enumerate(namespaces)}
+
+    model = SimpleNamespace(
+        core=SimpleNamespace(components=components(core)),
+        ran=SimpleNamespace(components=components(ran)),
+        ues=components(ues),
+        params=SimpleNamespace(k8s=SimpleNamespace(master_node="node1")),
+    )
+    if monitoring is not None:
+        model.monitoring = SimpleNamespace(namespace=monitoring, components=components([monitoring]))
+
+    class Step:
+        deployment_model = model
+
+        async def remove(self, **kwargs):
+            calls.append((name, kwargs))
+            if fail:
+                raise RuntimeError(f"{name} failed")
+
+    return Step()
+
+
+def test_network_namespaces():
+    calls = []
+    core = _step("core", calls, core=["free5gc-core", None], ran=["ocudu-ran"], ues=["srsue-ue"])
+    monitoring = _step("monitoring", calls, core=["free5gc-core", "kube-system"], monitoring="monitoring")
+    assert emulation.network_namespaces(monitoring, core) == ["free5gc-core", "monitoring", "ocudu-ran", "srsue-ue"]
+
+
+def test_cleanup_command():
+    command = emulation.cleanup_command(["free5gc-core", "monitoring"], timeout=60)
+    assert command[:2] == ["bash", "-c"]
+    assert subprocess.run([shutil.which("bash"), "-n", "-c", command[2]], check=False).returncode == 0
+    assert "for ns in free5gc-core monitoring; do" in command[2]
+    assert "--timeout 60s" in command[2]
+    assert '|| kubectl delete secret -n "$ns" -l owner=helm,name="$release"' in command[2]
+
+
+def test_remove_network_goes_on_after_a_failure(monkeypatch):
+    calls, commands = [], []
+
+    class Nodes:
+        def __init__(self, preceding):
+            self.deployment_model = preceding.deployment_model
+
+        async def run_node_command(self, **kwargs):
+            commands.append(kwargs)
+            return "monitoring: 0 release(s), 0 pod(s) left"
+
+    deployment = sys.modules.get("ifran.deployment") or ModuleType("ifran.deployment")
+    monkeypatch.setattr(deployment, "ProvisioningManagement", Nodes, raising=False)
+    monkeypatch.setitem(sys.modules, "ifran.deployment", deployment)
+    steps = [
+        _step("ue", calls, ues=["srsue-ue"]),
+        _step("monitoring", calls, monitoring="monitoring", fail=True),
+        _step("core", calls, core=["free5gc-core"]),
+    ]
+    errors, output = asyncio.run(emulation.remove_network(*steps, timeout=60))
+    assert [name for name, _ in calls] == ["ue", "monitoring", "core"]
+    assert all(kwargs == {"quiet": True} for _, kwargs in calls)
+    assert errors == ["Step: monitoring failed"]
+    assert output == "monitoring: 0 release(s), 0 pod(s) left"
+    assert commands == [
+        {
+            "command": emulation.cleanup_command(["free5gc-core", "monitoring", "srsue-ue"], 60),
+            "nodes": ["node1"],
+            "become": True,
+            "quiet": True,
+        }
+    ]
+
+
+def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None):
+    # Upstream IFRAN template stub: the rfsimulator and channelmod sections as IFRAN renders them
+    upstream = tmp_path / "ran" / "oai" / "oai-gnb"
+    upstream.mkdir(parents=True)
+    (upstream / "config.yaml.j2").write_text(
+        "gNBs:\n  -\n    min_rxtxtime: 6\n"
+        "rfsimulator:\n{% if component.advanced_config.rfsimulator %}\n"
+        "{{ component.advanced_config.rfsimulator | to_nice_yaml(indent=2) | indent(2, True) }}\n"
+        "{% else %}\n  - serveraddr: server\n    serverport: 4043\n{% endif %}\n"
+        "{% if component.advanced_config.channelmod %}\nchannelmod:\n"
+        "{{ component.advanced_config.channelmod | to_nice_yaml(indent=2) | indent(2, True) }}\n{% endif %}\n"
+        "log_config:\n  global_log_level: info\n"
+    )
+    filters = pytest.importorskip("ansible.plugins.filter.core").FilterModule().filters()
+    tests = pytest.importorskip("ansible.plugins.test.core").TestModule().tests()
+    assets = Path(emulation.__file__).parent / "assets"
+    environment = jinja2.Environment(  # noqa: S701 - YAML, as Ansible renders it
+        loader=jinja2.FileSystemLoader([str(assets), str(tmp_path)]), trim_blocks=True, undefined=jinja2.StrictUndefined
+    )
+    environment.filters.update(filters)
+    environment.tests.update(tests)
+    component = {"type": "gnb", "advanced_config": advanced_config, "extra_env_vars": extra_env_vars or {}}
+    return yaml.safe_load(environment.get_template("ran/oai/config.yaml.j2").render(component=component))
+
+
+def test_oai_config_renders_rfsimulator_as_a_list(tmp_path):
+    channel = emulation.rfsim_channel(2)
+    config = _render_oai_config(tmp_path, channel)
+    assert config["rfsimulator"] == [channel["rfsimulator"]]
+    assert config["channelmod"] == channel["channelmod"]
+    assert "do_SRS" not in config["gNBs"][0]
+
+
+def test_oai_config_keeps_the_default_rfsimulator_list(tmp_path):
+    config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None})
+    assert config["rfsimulator"] == [{"serveraddr": "server", "serverport": 4043}]
+
+
+def test_oai_config_with_csi_and_rfsimulator(tmp_path):
+    channel = emulation.rfsim_channel(1)
+    config = _render_oai_config(tmp_path, channel, {"CSI_LOGGING_ENABLED": "1"})
+    assert config["gNBs"][0]["do_SRS"] == "periodic"
+    assert config["gNBs"][0]["do_CSIRS"] == 1
+    assert config["rfsimulator"] == [channel["rfsimulator"]]

@@ -144,7 +144,40 @@ def test_udp_summary(tmp_path):
     (tmp_path / "ue1_downlink_udp.json").write_text(json.dumps(UDP_REPORT))
     (tmp_path / "ue1_downlink.json").write_text(json.dumps({"start": {"test_start": {"protocol": "TCP"}}}))
     (tmp_path / "scenario.json").write_text("[]")
+    # other files of a run: a "start" that is a time, a test_start that is not a dict
+    (tmp_path / "timeline_summary.json").write_text(json.dumps({"start": 1797261963.2, "end": 1797262040.9}))
+    (tmp_path / "odd.json").write_text(json.dumps({"start": {"test_start": 3}}))
     assert traffic.udp_summary(tmp_path) == (
         "ue1_downlink_udp  target 200 Mbps  received   199.5 Mbps  lost 40/4000 (1.00 %)  jitter 0.07 ms"
     )
     assert traffic.udp_summary(tmp_path / "missing").startswith("No UDP iperf report")
+
+
+def test_iperf_serve_without_idle_timeout(monkeypatch):
+    """The iperf3 of Ubuntu 22.04 has no --idle-timeout (2026-12-21, pc01): the server is started without it."""
+    import ifran.utils.ansible
+
+    commands = []
+
+    async def run_ansible_command(command, **kwargs):
+        commands.append((command, kwargs.get("retries")))
+        if command[0] == "pkill":
+            raise RuntimeError("Ansible playbook failed after 1 attempts")  # no server left on the port
+        return ""
+
+    class FakeIperf:
+        server, server_ip, _inventory, _runner = "pc01", "192.168.3.91", "pc01 ansible_host=pc01", "runner"
+        served = []
+
+        async def serve(self, port):
+            self.served.append(port)
+
+    monkeypatch.setattr(ifran.utils.ansible, "run_ansible_command", run_ansible_command)
+    iperf = FakeIperf()
+    asyncio.run(traffic.iperf_serve(iperf, 5202))
+    assert iperf.served == [5202] and commands == []  # NADOR's server, unchanged
+    asyncio.run(traffic.iperf_serve(iperf, 5203, idle_timeout=False))
+    assert commands == [
+        (["pkill", "-f", "iperf3 -s .*-p 5203 "], 1),
+        (["iperf3", "-s", "-D", "-1", "-B", "192.168.3.91", "-p", "5203", "-J"], None),
+    ]

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import io
 import json
 import urllib.error
@@ -263,15 +264,45 @@ def test_release_attempts_everything_and_reports_failures():
         if nodes[0] == "node1":
             raise RuntimeError("slices error")
 
+    async def run_node_command(command, nodes, **kwargs):
+        calls.append(f"stop {nodes[0]}")
+        assert command == ["sh", "-c", ci.STOP_PODS] and kwargs["become"]
+
     prov = SimpleNamespace(
         unprovision_rus=unprovision_rus,
         unprovision_ues=unprovision_ues,
         unprovision_nodes=unprovision_nodes,
+        run_node_command=run_node_command,
         deployment_model=SimpleNamespace(nodes=nodes),
     )
     failed = asyncio.run(ci.release(prov, ["node1", "node2"]))
-    assert calls == ["rus", "ues", "sopnode-f3", "node1", "node2"]
+    # the pods of a POS server are stopped before it is freed, the VMs need nothing
+    assert calls == ["rus", "ues", "stop sopnode-f3", "sopnode-f3", "node1", "node2"]
     assert set(failed) == {"RUs", "node1"}
+
+
+def test_release_frees_a_server_whose_pods_could_not_be_stopped():
+    calls = []
+    nodes = {"sopnode-f3": SimpleNamespace(provisioner="pos", is_provisioned=True)}
+
+    async def nothing(**kwargs):
+        pass
+
+    async def unprovision_nodes(nodes, **kwargs):
+        calls.append(nodes[0])
+
+    async def run_node_command(command, nodes, **kwargs):
+        raise RuntimeError("unreachable")
+
+    prov = SimpleNamespace(
+        unprovision_rus=nothing,
+        unprovision_ues=nothing,
+        unprovision_nodes=unprovision_nodes,
+        run_node_command=run_node_command,
+        deployment_model=SimpleNamespace(nodes=nodes),
+    )
+    assert set(asyncio.run(ci.release(prov, []))) == {"sopnode-f3 pods"}
+    assert calls == ["sopnode-f3"]
 
 
 def test_release_saved_without_models_releases_nothing(tmp_path):
@@ -281,6 +312,24 @@ def test_release_saved_without_models_releases_nothing(tmp_path):
 def test_release_saved_without_models(tmp_path, capsys):
     assert ci._release_saved(tmp_path) == 0
     assert "nothing was provisioned" in capsys.readouterr().out
+
+
+def test_release_saved_twice_releases_once(tmp_path, capsys):
+    # the notebook released everything: the release step of the CI must not power off again (R2Lab lease given back)
+    model = tmp_path / ci.DEPLOYMENT_MODEL_FILE
+    model.write_text("nodes: {}\n")
+    digest = hashlib.sha256(model.read_bytes()).hexdigest()
+    (tmp_path / ci.RELEASED_FILE).write_text(json.dumps({"deployment_model": digest, "released_at": "x"}))
+    assert ci._release_saved(tmp_path) == 0
+    assert "already released" in capsys.readouterr().out
+
+
+def test_release_saved_of_another_run_releases_again(tmp_path):
+    # released file of a former run in the same directory (by hand): the models of this run are released
+    (tmp_path / ci.DEPLOYMENT_MODEL_FILE).write_text("nodes: {}\n")
+    (tmp_path / ci.RELEASED_FILE).write_text(json.dumps({"deployment_model": "former", "released_at": "x"}))
+    with pytest.raises(FileNotFoundError):  # goes on to the models: the metamodel file of this test is missing
+        asyncio.run(ci.release_saved(tmp_path))
 
 
 def test_reserve_testbed_records_its_reservations(monkeypatch, tmp_path):

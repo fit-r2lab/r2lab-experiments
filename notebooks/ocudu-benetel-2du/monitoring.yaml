@@ -1,4 +1,4 @@
-# Monitoring runs on the VM node11: the CPUs of the RAN nodes sopnode-f3 and sopnode-f4 are isolated for the DUs.
+# Monitoring runs on the VM node11: the CPUs of the DU servers (DU_NODES) are isolated for the DUs.
 # ran_kpis and csi change the RAN: the notebook calls configure_ran_monitoring(ran, config) before ran.deploy().
 namespace: monitoring
 node_name: node11
@@ -6,9 +6,9 @@ metrics:
   ran:
     # OCUDU JSON metrics of every OCUDU component on its remote control server (ocudu-metrics chart)
     ran_kpis: {ocudu_port: 8001}
-    # du01 only: sopnode-f4 (du02) has no data disk for the CSI file
+    # both DUs, on the data disk of their server (sopnode-f4: thin LVM volume, r2lab_experiments.csi_storage)
     csi:
-      components: [du01]
+      components: [du01, du02]
       srs_period_ms: 40
       granularity: rb
       subcarrier_sampling: 1

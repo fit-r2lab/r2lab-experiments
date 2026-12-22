@@ -5,11 +5,14 @@
   register: ru_boot_id_before
   changed_when: false
 
+# The RU may close the SSH connection before reboot returns (unreachable, no rc): the boot ID check below
+# tells whether it rebooted
 - name: Reboot the RU
   ansible.builtin.raw: /sbin/reboot
   register: configure_reboot
   changed_when: true
-  failed_when: configure_reboot.rc not in [0, 255]
+  failed_when: (configure_reboot.rc | default(255)) not in [0, 255]
+  ignore_unreachable: true
 
 - name: Allow the RU to start rebooting
   ansible.builtin.pause:
