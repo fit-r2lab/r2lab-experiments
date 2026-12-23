@@ -18,7 +18,7 @@ is in the `r2lab_experiments` package of this repository, and goes away once IFR
 | `notebooks/oai-benetel-2du` | OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 ↔ du02 |
 | `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
-| `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 → du02 |
+| `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 ↔ du02 |
 | `notebooks/oai-n3xx` | OAI gNB on a sopnode server (`RAN_NODE`), CSI | USRP N320 or N300 (`N3XX_USRP`, 10 Gbit/s SFP+) | – |
 | `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on a fit node | USRP B210 (USB 3) | – |
 | `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
@@ -32,15 +32,17 @@ queries of its experiments (`queries.json`) and, for the Benetel ones, the netpl
 
 Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
 playbook of this repository: provisioning of the nodes, RUs and UEs; Kubernetes; core (and RIC) with the RAN node
-setup (`fhi72` for Benetel, 5g_ansible `tuning` for AW2S); RAN; monitoring and UE connection. Stages that do not depend
+setup (`fhi72` for Benetel, 5g_ansible `tuning` for AW2S and the N3xx); RAN; monitoring and UE
+connection. Stages that do not depend
 on each other run at the same time (`asyncio.gather`): the RU and UE configuration during Kubernetes, the RAN node
 setup during the core deployment. The "How the deployment runs" cell of each notebook gives its stages.
 
 The `-interference` notebooks deploy the same network as their base notebook, then run the interference scenario of
 5g_ansible: during an iperf transfer of one UE, a USRP emits noise in the band of the cell, between a baseline and a
 recovery section, and a fit node can show the spectrum. The noise generator is the R2Lab N320 or N300, driven by a
-POS server that the notebook adds to the deployment (`sopnode-f1` with Benetel, `sopnode-f2` with AW2S) for noise of
-tens of MHz, or the USRP of a fit node (B210 on fit02, B205mini on fit08) for narrower noise. The notebooks explain the
+POS server that the notebook adds to the deployment (`NOISE_SERVER`, another server than that of the gNB: by default
+`sopnode-f1` with Benetel, `sopnode-f2` with AW2S) for noise of tens of MHz, or the USRP of a fit
+node (B210 on fit02, B205mini on fit08) for narrower noise. The notebooks explain the
 configuration (USRP, frequency, width, gain, waveform), and analyze the run whatever the settings: impact summary of
 the iperf UE (throughput, MCS, BLER, CQI, power headroom, I0 in and out of the emission, per section), time series
 around the emission, the uplink seen by the OAI gNB (received power, SNR, MCS, power headroom, UL failures, from its
@@ -82,7 +84,9 @@ The SLICES CLI must be logged in (`slices auth login`). R2Lab and the POS nodes 
 use, reserved for 2 hours at most: before provisioning, each notebook reserves those of its deployment model
 (`r2lab_experiments.reservation`), keeps those already reserved by you as they are, and stops, reserving nothing, when
 one is reserved by someone else. Only the RAN nodes are servers
-(POS: `sopnode-f1`/`f2` for AW2S, `sopnode-f3`/`f4` for Benetel); the Kubernetes control plane, the core, the CUs, the
+(POS: `sopnode-f1`/`f2` for AW2S; by default `sopnode-f3`/`f4` for Benetel and `sopnode-f1` for the N3xx, or any of
+the four where the parameters cell has `RAN_NODE` or `DU_NODES`), with the noise server of the interference notebooks
+and the user-plane server of `oai-benetel-debug-perf`; the Kubernetes control plane, the core, the CUs, the
 RIC and the monitoring run on VMs (BI), destroyed by the last cell of each notebook, which also powers off the RUs and
 the UEs, frees the POS nodes and, by default, gives back the R2Lab and POS reservations of the notebook, made or kept.
 `oai-b210` is the exception: the whole network runs on the R2Lab miniPC of the B210 (pc01 or pc02), which neither the
@@ -92,9 +96,10 @@ miniPCs): the other miniPC stays free for its B210.
 
 ## What `r2lab_experiments` provides, until IFRAN has it
 
-- `OAI_CHARTS`: the OAI charts of IFRAN's `fhi72` branch with the NADOR monitoring additions (metrics-parser
+- `OAI_CHARTS`: the OAI charts of IFRAN's former `fhi72` branch with the NADOR monitoring additions (metrics-parser
   sidecar reading the 2026.w46 UE header, CSI file on a hostPath, CSI flush thread out of the L1 thread pool). On an
-  O-RAN 7.2 node, their values set the radio `fhi72`, the SR-IOV VFs and the 1G hugepages from `miscellaneous`.
+  O-RAN 7.2 node, their values set the radio `fhi72`, the SR-IOV VFs and the 1G hugepages from `miscellaneous`. With
+  an N300/N320, they give UHD its management address (`mgmt_addr`) and the pod a route to it on the USRP VLAN.
 - `OCUDU_CHARTS`: the OCUDU gNB and DU charts with the O-RAN 7.2 fronthaul (SR-IOV VF, 1G hugepages, VF and CPU
   placeholders replaced at start), and their templates: CSI logger SRS, and with `ru_ofh` no `ru_sdr` section, a
   DPDK `hal` section and the SSB power (-28 dBm).
@@ -106,7 +111,8 @@ miniPCs): the other miniPC stays free for its B210.
   server), then reports it with NADOR's `HandoverWatch` and pings from the UE.
 
 - `r2lab_experiments.interference`: the USRPs of the interference scenario, which IFRAN does not drive (`rhubarbe`
-  on the R2Lab gateway for the N320/N300 power and the fit nodes, `uhd_siggen` noise generator on the noise server or
+  on the R2Lab gateway for the N320/N300 power, also used by `oai-n3xx`, and the fit nodes,
+  `uhd_siggen` noise generator on the noise server or
   the fit node, `uhd_rx_cfile` spectrum snapshots or `uhd_fft` in VNC), and the analysis of the run artifacts
   (sections, Prometheus means and time series, iperf throughput per section, emission bands of each waveform, signal
   and noise per RB from the CSI and RBs hit, uplink statistics of the OAI gNB from its logs, run summaries, Grafana
@@ -136,7 +142,8 @@ miniPCs): the other miniPC stays free for its B210.
     Ziyad Mabrouk's benetel_example (963744a), with the linuxptp build always run;
   - `benetel`: Benetel RU configuration over SSH, through the RAN node of each RU (jumphost), with raw commands (the
     RUs have no Python), then reboot and wait for the radio initialization: playbook and roles of the IFRAN Benetel
-    example (ifran-project/ifran#29, 3cedf64);
+    example (ifran-project/ifran#29, 3cedf64). Then, once per experiment, check that no DU left running elsewhere
+    sends to the RU (`idle` role, fronthaul counters of the RU);
   - `usrp_noise`: noise server of the interference notebooks, R2Lab netplan then UHD 4.7 and GNU Radio built from
     source (`uhd_gnuradio` role, from the 5g_ansible `setup/uhd-gnuradio` role).
 
@@ -160,20 +167,21 @@ whose cells release the nodes):
 
 | To | Cell | Notebooks |
 |---|---|---|
-| run the test again, with other settings | `retest` (before the iperf test): change the settings in the cells after it | iperf and 2-DU notebooks |
+| run the test again, with other settings | `retest` (before the iperf test): change the settings in the cells after it | iperf and 2-DU notebooks, except `oai-b210` |
 | run the interference scenario again, with other settings | `intf-retest` (section 6): `RETEST = {"NOISE_GAIN": 46}`, `{"PRESET": "data"}`, `{"INTERFERENCE": False}` (reference run)... | `-interference` |
 | analyse a run again, the last one or another one of `results/` | the first cell of the analysis (section 8): set `output_directory` to the run; its settings are read from its files | `-interference` |
 | try another OAI image | `ran-redeploy` (section 4): `OAI_TAG = "<tag>"`; the RAN is uninstalled, deployed again with this tag, the monitoring follows, the UEs attach again | OAI with Benetel RUs |
 
 These cells load the code of this repository again: after a `git pull` or a `git apply`, revert the notebook to its
 version on disk (VS Code: **File: Revert File**, without saving it before), then run from one of them; the kernel
-keeps the deployment. The USRPs, the noise server, the carrier and the gNB configuration of the deployment model need
+keeps the deployment. In `oai-n3xx`, the cell `n3xx-switch` changes the USRP of the gNB (`SWITCH_TO`). The USRPs of the
+interference, the noise server, the carrier and the gNB configuration of the deployment model need
 a new deployment (Run All): each IFRAN manager copies the model of the stage before it when it is created.
 
 ## Results
 
-Each run writes its directory under `notebooks/<name>/results/` (`iperf-<time>` or `interference-<time>`), which is
-not committed:
+Each run writes its directory under `notebooks/<name>/results/` (`iperf-<time>` or `interference-<time>`; also
+`idle-<time>` in `oai-benetel-debug-perf`), which is not committed:
 
 - the artifacts of NADOR: sections and timeline (`timeline_summary.json`), Prometheus export, Loki logs
   (`logs/loki.jsonl`), CSI cut per section (`csi/<component>/by_window/section/`), metadata of the run;
