@@ -8,6 +8,10 @@ interference.
 NADOR is used as published (`nador==1.1.1`), without changes. What the notebooks need and neither tool provides yet
 is in the `r2lab_experiments` package of this repository, and goes away once IFRAN has it.
 
+[5g_ansible](https://github.com/sopnode/5g_ansible), another project for the same testbed, deploys and monitors 5G
+networks with Ansible alone. The notebooks do not need it: they take from it the tuning of the RAN nodes, radio
+configurations and the interference scenario, and name it where they do.
+
 ## Notebooks
 
 | Notebook | RAN | Radio units | Handover |
@@ -32,7 +36,7 @@ queries of its experiments (`queries.json`) and, for the Benetel ones, the netpl
 
 Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
 playbook of this repository: provisioning of the nodes, RUs and UEs; Kubernetes; core (and RIC) with the RAN node
-setup (`fhi72` for Benetel, 5g_ansible `tuning` for AW2S and the N3xx); RAN; monitoring and UE
+setup (`fhi72` for Benetel, `tuning` for AW2S and the N3xx); RAN; monitoring and UE
 connection. Stages that do not depend
 on each other run at the same time (`asyncio.gather`): the RU and UE configuration during Kubernetes, the RAN node
 setup during the core deployment. The "How the deployment runs" cell of each notebook gives its stages.
