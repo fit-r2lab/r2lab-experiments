@@ -1,0 +1,46 @@
+# No fronthaul traffic expected on the RU before the DU of this run starts. A DU left running elsewhere (a freed POS
+# server keeps its pods, a previous run) keeps sending to the RU, which then receives two DUs once ours starts
+# (2026-12-19: about 174k packets/s instead of 87k, many late, UEs no longer attaching).
+# Checked once per experiment: when the playbook runs again, the traffic can be that of our own DU. The RU keeps the
+# kubeconfig name (.k8s-<experiment>.conf) of the last experiment that passed the check; a failed check is done again.
+---
+- name: Read the last experiment that passed the check
+  ansible.builtin.raw: cat /tmp/ru_idle_checked 2>/dev/null || true
+  become: true
+  register: ru_idle_checked
+  changed_when: false
+
+- name: Check the fronthaul traffic of the RU
+  when: ru_idle_checked.stdout | trim != params.k8s.local_kubeconfig_path | basename
+  block:
+    # kpi.sh prints one sample per second until interrupted, the first one after up to 4 s (2026-12-23, RU just booted):
+    # stopped after 10 s (raw: no Python on the RU)
+    - name: Read the fronthaul counters of the RU
+      ansible.builtin.raw: >-
+        kpi.sh 2>&1 & pid=$!; sleep 10; kill $pid 2>/dev/null; wait $pid 2>/dev/null; true
+      become: true
+      register: ru_kpi
+      changed_when: false
+
+    # Samples: "time | RX_TOTAL | RX_ON_TIME | ...": the received packets per second, second column
+    - name: Keep the received packets per second of each sample
+      ansible.builtin.set_fact:
+        ru_rx_samples: "{{ ru_kpi.stdout | regex_findall(':[0-9.]+ *[|] *-?([0-9]+)') | map('int') | list }}"
+
+    - name: Fail when the RU gives no fronthaul counters
+      ansible.builtin.fail:
+        msg: "No kpi.sh sample from RU {{ inventory_hostname }}: {{ ru_kpi.stdout | trim | truncate(300) }}"
+      when: ru_rx_samples | length == 0
+
+    - name: Fail when a DU outside this run already sends to the RU
+      ansible.builtin.fail:
+        msg: >-
+          RU {{ inventory_hostname }} already receives {{ ru_rx_samples | max }} fronthaul packets/s before the DU of
+          this run starts: a DU left running elsewhere sends to it. Stop it (nr-softmodem or gnb/odu on the other
+          sopnode servers), then run this cell again.
+      when: ru_rx_samples | max > 100
+
+    - name: Remember that this experiment passed the check
+      ansible.builtin.raw: echo '{{ params.k8s.local_kubeconfig_path | basename }}' > /tmp/ru_idle_checked
+      become: true
+      changed_when: false

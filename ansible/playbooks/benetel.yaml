@@ -19,3 +19,9 @@
   gather_facts: false
   roles:
     - role: "benetel/wait"
+
+- name: Check that no other DU sends to the RU
+  hosts: rus
+  gather_facts: false
+  roles:
+    - role: "benetel/idle"
