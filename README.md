@@ -14,22 +14,59 @@ configurations and the interference scenario, and name it where they do.
 
 ## Notebooks
 
+Names follow `<RAN>-<radio>[-<scenario>]`. To begin, `emulation` needs no radio, then `oai-benetel` is the simplest
+deployment on R2Lab.
+
+### One gNB
+
+One gNB, and iperf tests of its UEs.
+
+| Notebook | RAN | Radio units |
+|---|---|---|
+| `notebooks/oai-benetel` | OAI gNB, O-RAN 7.2 | Benetel RAN550 (benetel1) |
+| `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 |
+| `notebooks/oai-aw2s` | OAI gNB | AW2S Jaguar |
+| `notebooks/oai-n3xx` | OAI gNB on a sopnode server (`RAN_NODE`), CSI | USRP N320 or N300 (`N3XX_USRP`, 10 Gbit/s SFP+) |
+| `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on a fit node | USRP B210 (USB 3) |
+
+### Handover between two DUs
+
+A split RAN whose UE is handed over from one DU to the other over F1.
+
 | Notebook | RAN | Radio units | Handover |
 |---|---|---|---|
-| `notebooks/oai-aw2s` | OAI gNB | AW2S Jaguar | – |
-| `notebooks/oai-aw2s-2du` | OAI CU-CP, CU-UP, 2 DUs | AW2S Jaguar, Panther | F1, du01 ↔ du02: fails, the AW2S RUs cannot be synchronized |
-| `notebooks/oai-benetel` | OAI gNB, O-RAN 7.2 | Benetel RAN550 (benetel1) | – |
 | `notebooks/oai-benetel-2du` | OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 ↔ du02 |
-| `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 | – |
-| `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
 | `notebooks/ocudu-benetel-2du` | OCUDU CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | benetel1, benetel2 | F1, du01 ↔ du02 |
-| `notebooks/oai-n3xx` | OAI gNB on a sopnode server (`RAN_NODE`), CSI | USRP N320 or N300 (`N3XX_USRP`, 10 Gbit/s SFP+) | – |
-| `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on a fit node | USRP B210 (USB 3) | – |
-| `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar | – |
-| `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 | – |
-| `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 | – |
-| `notebooks/ci-oai` | CI test of a duranta-images build: OAI gNB, then OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2 | AW2S Jaguar, then benetel1, benetel2 | F1, du01 → du02 |
-| `notebooks/emulation` | Emulated on VMs: OAI gNB (RF simulator), OCUDU gNB (ZeroMQ) or UERANSIM; Open5GS, OAI or free5gc core | – (simulated UEs) | – |
+| `notebooks/oai-aw2s-2du` | OAI CU-CP, CU-UP, 2 DUs | AW2S Jaguar, Panther | F1, du01 ↔ du02: fails, the AW2S RUs cannot be synchronized |
+
+### Radio interference
+
+The network of the notebook of the same name without `-interference`, then the interference scenario described below.
+
+| Notebook | RAN | Radio units |
+|---|---|---|
+| `notebooks/oai-benetel-interference` | OAI gNB, O-RAN 7.2 | benetel1 |
+| `notebooks/ocudu-benetel-interference` | OCUDU gNB, O-RAN 7.2 | benetel1 |
+| `notebooks/oai-aw2s-interference` | OAI gNB | AW2S Jaguar |
+
+### Without radio
+
+Simulated UEs on VMs only: no R2Lab reservation.
+
+| Notebook | Network |
+|---|---|
+| `notebooks/emulation` | Emulated on VMs: OAI gNB (RF simulator), OCUDU gNB (ZeroMQ) or UERANSIM; Open5GS, OAI or free5gc core |
+
+### Maintenance
+
+To look for a loss of throughput, and to test new OAI images.
+
+| Notebook | RAN | Radio units |
+|---|---|---|
+| `notebooks/oai-benetel-debug-perf` | OAI CU-CP, CU-UP, DU, O-RAN 7.2; to find where the user-plane throughput is lost (drop counters, CPU idle states of the VMs, user plane on a VM or a sopnode server) | benetel1 |
+| `notebooks/ci-oai` | CI test of a duranta-images build: OAI gNB, then OAI CU-CP, CU-UP, 2 DUs, O-RAN 7.2; F1 handover du01 → du02 | AW2S Jaguar, then benetel1, benetel2 |
+
+### What they have in common
 
 Each notebook with monitoring (optional in `oai-b210`) has its monitoring profile (`monitoring.yaml`), the Prometheus
 queries of its experiments (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
@@ -37,8 +74,7 @@ queries of its experiments (`queries.json`) and, for the Benetel ones, the netpl
 Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
 playbook of this repository: provisioning of the nodes, RUs and UEs; Kubernetes; core (and RIC) with the RAN node
 setup (`fhi72` for Benetel, `tuning` for AW2S and the N3xx); RAN; monitoring and UE
-connection. Stages that do not depend
-on each other run at the same time (`asyncio.gather`): the RU and UE configuration during Kubernetes, the RAN node
+connection. Stages that do not depend on each other run at the same time (`asyncio.gather`): the RU and UE configuration during Kubernetes, the RAN node
 setup during the core deployment. The "How the deployment runs" cell of each notebook gives its stages.
 
 The `-interference` notebooks deploy the same network as their base notebook, then run the interference scenario of
