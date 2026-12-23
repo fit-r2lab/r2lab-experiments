@@ -17,6 +17,6 @@
   hosts: "{{ noise_node }}"
   gather_facts: true
   roles:
-    # netplan role of the r2lab tuning (notebooks/oai-aw2s/tuning), one netplan file per server
+    # netplan role of the r2lab tuning (tuning.yaml), one netplan file per server
     - role: tuning/netplan
     - role: uhd_gnuradio

@@ -1,0 +1,10 @@
+# R2Lab netplan, NIC and CPU tuning of the RAN servers (roles from https://github.com/sopnode/5g_ansible).
+# Extra variable: tuning_hosts, the servers to tune when some ran_nodes are not radio servers (VM of the CUs).
+---
+- name: Setup RAN nodes
+  hosts: "{{ tuning_hosts | default('ran_nodes') }}"
+  gather_facts: true
+  roles:
+    - role: tuning/netplan
+    - role: tuning/optimization/nic
+    - role: tuning/optimization/cpu

@@ -148,6 +148,8 @@ miniPCs): the other miniPC stays free for its B210.
     RUs have no Python), then reboot and wait for the radio initialization: playbook and roles of the IFRAN Benetel
     example (ifran-project/ifran#29, 3cedf64). Then, once per experiment, check that no DU left running elsewhere
     sends to the RU (`idle` role, fronthaul counters of the RU);
+  - `tuning`: R2Lab netplan, NIC and CPU tuning of the AW2S and N3xx servers, from 5g_ansible; the Benetel notebooks
+    use its netplan role only;
   - `usrp_noise`: noise server of the interference notebooks, R2Lab netplan then UHD 4.7 and GNU Radio built from
     source (`uhd_gnuradio` role, from the 5g_ansible `setup/uhd-gnuradio` role).
 
