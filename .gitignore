@@ -1,6 +1,7 @@
 .venv/
 .env
-.env~
+# editor backups (such as .env~, which holds the secrets of .env)
+*~
 __pycache__/
 *.egg-info/
 .ipynb_checkpoints/
