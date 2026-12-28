@@ -18,6 +18,8 @@
   ansible.builtin.pause:
     seconds: 200
 
+# until does not retry an unreachable host: the SSH retries (after 1, 3, 7, 15, then every 30 s, about 8 minutes) wait for
+# an RU that boots slowly
 - name: Read the RU boot ID after reboot
   ansible.builtin.raw: cat /proc/sys/kernel/random/boot_id
   register: ru_boot_id_after
@@ -30,3 +32,5 @@
     (ru_boot_id_after.stdout | trim) !=
     (ru_boot_id_before.stdout | trim)
   ignore_unreachable: true
+  vars:
+    ansible_ssh_retries: 20
