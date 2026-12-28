@@ -34,6 +34,13 @@ async def _new_sessions(core: Any, supis: dict[str, str], since: float) -> dict[
     return found
 
 
+async def _each(action: Any, ues: list[str], failures: dict[str, Exception], **kwargs: Any) -> list[str]:
+    """Run a UE action on each UE: records the UEs that fail in failures, returns the others."""
+    results = await asyncio.gather(*(action(ues=[name], **kwargs) for name in ues), return_exceptions=True)
+    failures.update({name: result for name, result in zip(ues, results, strict=True) if isinstance(result, Exception)})
+    return [name for name in ues if name not in failures]
+
+
 async def connect_ues(  # noqa: PLR0917
     ue: Any,
     core: Any,
@@ -41,12 +48,15 @@ async def connect_ues(  # noqa: PLR0917
     attempts: int = 3,
     timeout: float = 90,
     poll: float = 10,
+    failures: dict[str, Exception] | None = None,
 ) -> dict[str, str]:
     """
     Connect COTS UEs and wait until the SMF has created a PDU session for each one.
 
     A UE without session after timeout seconds is disconnected and connected again, up to attempts connections.
     ue is the UEManagement of the notebook, core its CoreManagement (Open5GS). Returns the IPv4 address of each UE.
+    With failures (UE -> error, filled here), a UE that cannot be connected does not stop the others: it is left out of
+    the returned addresses instead of raising.
     """
     metamodel_ues = ue.mutable_metamodel.ues
     names = ues if ues is not None else [name for name, meta in metamodel_ues.items() if meta.type.value == "cots"]
@@ -60,10 +70,18 @@ async def connect_ues(  # noqa: PLR0917
     for attempt in range(1, attempts + 1):
         if attempt > 1:
             print(f"no PDU session for {', '.join(pending)}: disconnect and connect again ({attempt}/{attempts})")
-            await ue.disconnect(ues=pending, force=True)
+            if failures is None:
+                await ue.disconnect(ues=pending, force=True)
+            else:
+                pending = await _each(ue.disconnect, pending, failures, force=True)
         start = time.monotonic()
-        await ue.connect(ues=pending)
-        while pending and time.monotonic() - start < timeout:
+        if failures is None:
+            await ue.connect(ues=pending)
+        else:
+            pending = await _each(ue.connect, pending, failures)
+        # counted from the end of connect, which can take minutes when IFRAN tries a UE again
+        connected = time.monotonic()
+        while pending and time.monotonic() - connected < timeout:
             await asyncio.sleep(poll)
             for name, (dnn, address) in (await _new_sessions(core, {n: supis[n] for n in pending}, start)).items():
                 print(f"{name} (imsi-{supis[name]}): PDU session on DNN {dnn}, address {address}")
@@ -71,7 +89,11 @@ async def connect_ues(  # noqa: PLR0917
                 pending.remove(name)
         if not pending:
             return addresses
-    raise RuntimeError(
+    error = RuntimeError(
         f"no PDU session in the SMF for {', '.join(pending)} after {attempts} connections: check that the cell is on "
         "the air (DU log) and that the UE registered (AMF log, 'Registration complete')"
     )
+    if failures is None:
+        raise error
+    failures.update(dict.fromkeys(pending, error))
+    return addresses

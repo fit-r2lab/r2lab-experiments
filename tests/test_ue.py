@@ -113,3 +113,23 @@ def test_no_session_after_all_attempts():
     with pytest.raises(RuntimeError, match="no PDU session in the SMF for qhat03 after 3 connections"):
         run(ue, core, ues=["qhat03"], timeout=0.02)
     assert [call[0] for call in ue.calls].count("connect") == 3
+
+
+def test_a_failed_ue_does_not_stop_the_others():
+    # the CI run of 2026-12-28: the connect of qhat02 fails (HTTP 422), qhat03 gets no session
+    smf: list[str] = []
+    ue, core = FakeUE(smf, lost={"qhat03": 5}), FakeCore(smf)
+    connect = ue.connect
+
+    async def connect_without_qhat02(ues):
+        if ues == ["qhat02"]:
+            raise RuntimeError("UE 'qhat02' connect action failed.")
+        await connect(ues)
+
+    ue.connect = connect_without_qhat02
+    failures: dict[str, Exception] = {}
+    assert run(ue, core, timeout=0.02, failures=failures) == {"qhat01": "11.1.1.2"}
+    assert {name: str(error)[:20] for name, error in failures.items()} == {
+        "qhat02": "UE 'qhat02' connect ",
+        "qhat03": "no PDU session in th",
+    }
