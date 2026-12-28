@@ -149,6 +149,8 @@ def report(directory: Path) -> str:
     for message in errors:
         print(_annotation(message))
     lines = [f"### CI test: {status.get('status', 'no status')}", "", *(f"- {message}" for message in errors), ""]
+    if throughput := status.get("iperf_mbps"):
+        lines += ["| iperf | Mbit/s |", "|---|---|", *(f"| {name} | {mbps} |" for name, mbps in throughput.items()), ""]
     lines += ["| Section | Cell | Duration | State |", "|---|---|---|---|", *rows, *details]
     return "\n".join(lines) + "\n"
 

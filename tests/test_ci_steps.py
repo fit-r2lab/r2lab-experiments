@@ -114,3 +114,8 @@ def test_report_of_failed_steps(tmp_path, capsys):
     page = ci_steps.report(tmp_path)
     assert capsys.readouterr().out == "::error::connection of qhat02: 100%25\n"
     assert page.startswith("### CI test: failed\n\n- connection of qhat02: 100%\n")
+
+
+def test_report_shows_the_throughput(tmp_path):
+    (tmp_path / ci_steps.STATUS_FILE).write_text('{"status": "passed", "iperf_mbps": {"qhat01 uplink": 30.2}}')
+    assert "| iperf | Mbit/s |\n|---|---|\n| qhat01 uplink | 30.2 |\n\n" in ci_steps.report(tmp_path)
