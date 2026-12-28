@@ -843,3 +843,112 @@ def test_run_settings(tmp_path):
     assert got["EMISSION_BANDS"] == [(3416.64e6, 3447.36e6)]
     assert "command" not in got["INTERFERENCE_SETTINGS"]
     assert "windows" not in got and "spectra" not in got  # files the run does not have
+
+
+# A fake N3xx for n3xx_select_script: two rootfs trees (p2 = 4.7.0.0, p3 = 4.11.0.0), the running partition (kernel
+# root=) and the U-Boot boot partition kept apart, the device commands as scripts and an ssh that runs the remote
+# command locally on these trees; a reboot boots the U-Boot partition and drops the ssh session (exit 255).
+FAKE_SSH = r"""#!/bin/bash
+T=@T@
+while [[ $1 == -o ]]; do shift 2; done
+shift
+[ "$(cat $T/down)" -gt 0 ] && { echo $(($(cat $T/down) - 1)) > $T/down; echo "No route to host" >&2; exit 255; }
+c="$*"
+pat='$1/$f'; rep='${1:-'"$T/p$(cat $T/running)"'}/$f'
+c=${c//"$pat"/$rep}
+c=${c//\/mnt\/other/$T/mnt}
+echo "root=/dev/mmcblk0p$(cat $T/running) rw rootwait" > $T/cmdline
+c=${c//\/proc\/cmdline/$T/cmdline}
+rm -f $T/dropped
+PATH=$T/dev:$PATH sh -c "$c"; rc=$?
+/bin/sleep 0.3
+[ -f $T/dropped ] && exit 255
+exit $rc
+"""
+FAKE_DEVICE = {
+    "fw_printenv": 'echo "mender_boot_part=$(cat @T@/env)"',
+    "fw_setenv": '[ "$1" = mender_boot_part ] && echo "$2" > @T@/env; true',
+    "mount": "n=${3#/dev/mmcblk0p}; rm -rf @T@/mnt; cp -r @T@/p$n @T@/mnt",
+    "umount": "true",
+    "reboot": "cp @T@/env @T@/running; touch @T@/dropped",
+    "journalctl": 'echo "RPC server ready!"',
+    "sleep": "true",
+}
+
+
+@pytest.fixture
+def fake_n3xx(tmp_path, monkeypatch):
+    for part, python, version in ((2, "python3.10", "4.7.0.0"), (3, "python3.12", "4.11.0.0")):
+        mpm = tmp_path / f"p{part}/usr/lib/{python}/site-packages/usrp_mpm/periph_manager"
+        mpm.mkdir(parents=True)
+        (mpm / "__init__.py").write_text(f'# MPM\n__version__ = "{version}"\n')
+    for name, value in {"running": "2", "env": "2", "down": "0"}.items():
+        (tmp_path / name).write_text(value)
+    for directory, scripts in (("bin", {"ssh": FAKE_SSH}), ("dev", FAKE_DEVICE)):
+        (tmp_path / directory).mkdir()
+        for name, body in scripts.items():
+            script = tmp_path / directory / name
+            text = body if body.startswith("#!") else f"#!/bin/sh\n{body}\n"
+            script.write_text(text.replace("@T@", str(tmp_path)))
+            script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{tmp_path / 'dev'}:/usr/bin:/bin")
+    return tmp_path
+
+
+def select(fake, version, reboot=True):
+    result = subprocess.run(
+        ["/bin/sh", "-c", interference.n3xx_select_script("192.168.3.152", version, reboot=reboot)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    state = {name: (fake / name).read_text().strip() for name in ("running", "env")}
+    return result.returncode, result.stdout, state
+
+
+def test_n3xx_select_script(fake_n3xx):
+    assert select(fake_n3xx, "4.7.0.0") == (0, "running 4.7.0.0 on p2\n", {"running": "2", "env": "2"})
+    code, out, state = select(fake_n3xx, "4.11.0.0")  # switch, reboot dropping the ssh session
+    assert (code, state) == (0, {"running": "3", "env": "3"})
+    assert out.splitlines() == ["switching p2 -> p3", "running 4.11.0.0 on p3"]
+    # cleanup: default for the next power on, no reboot; selected again in the same session
+    assert select(fake_n3xx, "4.7.0.0", reboot=False) == (0, "next boot: p2 (4.7.0.0)\n", {"running": "3", "env": "2"})
+    assert select(fake_n3xx, "4.11.0.0") == (0, "running 4.11.0.0 on p3\n", {"running": "3", "env": "3"})
+    code, out, state = select(fake_n3xx, "4.9.0.0")
+    assert (code, state) == (1, {"running": "3", "env": "3"})
+    assert "4.9.0.0 on neither partition (p3: 4.11.0.0, p2: 4.7.0.0)" in out
+
+
+def test_n3xx_select_script_waits_for_a_booting_device(fake_n3xx):
+    (fake_n3xx / "down").write_text("3")
+    code, out, state = select(fake_n3xx, "4.11.0.0")
+    assert (code, state) == (0, {"running": "3", "env": "3"})
+    assert out.splitlines()[-1] == "running 4.11.0.0 on p3"
+
+
+def test_select_n3xx_uhd(monkeypatch):
+    calls = []
+
+    async def fake_run(args, timeout):
+        calls.append(args)
+        return output
+
+    monkeypatch.setattr(interference, "_run", fake_run)
+    output = "running 4.7.0.0 on p2\n"
+    assert asyncio.run(interference.select_n3xx_uhd(["ssh", "noise"], "n320")) == output
+    assert calls[0][:2] == ["ssh", "noise"]
+    assert "D=192.168.3.152; V=4.7.0.0" in calls[0][2]
+    output = "next boot: p2 (4.7.0.0)\n"
+    with pytest.raises(RuntimeError, match="n300 does not run UHD 4.11.0.0"):
+        asyncio.run(interference.select_n3xx_uhd(["ssh", "noise"], "n300", "4.11.0.0"))
+    with pytest.raises(ValueError, match="usrp must be one of"):
+        asyncio.run(interference.select_n3xx_uhd(["ssh", "noise"], "b210"))
+
+
+def test_n3xx_uhd_for_oai():
+    assert interference.n3xx_uhd_for_oai("2026.w49") == "4.11.0.0"
+    assert interference.n3xx_uhd_for_oai("2027.w01") == "4.11.0.0"
+    assert interference.n3xx_uhd_for_oai("2026.w48") == "4.7.0.0"
+    assert interference.n3xx_uhd_for_oai("2025.w52") == "4.7.0.0"
+    with pytest.raises(ValueError, match="YYYY.wNN"):
+        interference.n3xx_uhd_for_oai("develop")

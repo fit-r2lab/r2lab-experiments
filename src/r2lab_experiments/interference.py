@@ -37,6 +37,8 @@ from typing import Any
 __all__ = [
     "CSI_INT16_LIMIT",
     "FIT_USRPS",
+    "N3XX_UHD_DEFAULT",
+    "OAI_UHD_4_11_TAG",
     "N3XX_USRPS",
     "UHD_ENVIRONMENT",
     "WAVEFORMS",
@@ -49,6 +51,8 @@ __all__ = [
     "gateway_command",
     "grafana_dashboards",
     "iperf_intervals",
+    "n3xx_select_script",
+    "n3xx_uhd_for_oai",
     "node_ssh_command",
     "power_n3xx",
     "power_off_fit_node",
@@ -56,6 +60,7 @@ __all__ = [
     "prometheus_section_means",
     "restart_n3xx",
     "section_windows",
+    "select_n3xx_uhd",
     "spectrum_snapshot",
     "ue_sections",
     "wait_n3xx_rfnoc",
@@ -78,6 +83,55 @@ UHD_ENVIRONMENT = (
     "LD_LIBRARY_PATH=/usr/local/lib LD_PRELOAD=/usr/local/lib/libuhd.so.4.7.0 PATH=/usr/local/bin:$PATH "
     "PYTHONPATH=$(ls -d /usr/local/lib/python3*/dist-packages 2>/dev/null | paste -sd:)"
 )
+# UHD versions of the R2Lab N3xx, one on each of their two boot partitions (A/B): 4.7.0.0, the R2Lab default (UHD of
+# the servers driving them, UHD_ENVIRONMENT), and 4.11.0.0. The host UHD and the MPM of the N3xx must be compatible,
+# otherwise UHD fails to connect ("Unknown error during attempt to establish RPC connection", "RPC version mismatch"):
+# UHD 4.5 to 4.9 share the MPM compat number 5.3 (an MPM 4.7 serves them), 4.10 and 4.11 each have their own.
+# Temporary, until R2Lab selects the UHD version itself (power API, rhubarbe off: pending PR): each notebook selects
+# the version it needs before using an N3xx (n3xx_select_script, select_n3xx_uhd), and sets the default back in its
+# cleanup when it changed it (oai-n3xx), for the users that do not go through these notebooks.
+N3XX_UHD_DEFAULT = "4.7.0.0"
+# First Duranta tag whose OAI images use UHD 4.11.0.0 (docker/Dockerfile.base.*: UHD_VERSION; 4.8.0.0 before)
+OAI_UHD_4_11_TAG = "2026.w49"
+# Shell script selecting the boot partition of an N3xx that holds a UHD version, run on a host that reaches its
+# management address (ssh as root, no password on the N3xx), see n3xx_select_script
+N3XX_SELECT = r"""
+D=@ADDR@; V=@VER@
+ssh_n3xx() {
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
+        root@$D "$@" </dev/null
+}
+# Runs on the N3xx (BusyBox), r = running partition (kernel root=): "running <ver> on p<r>" if it runs <ver> (boot
+# partition set back to r if needed); otherwise selects the other partition, then reboots (@REBOOT@ = 1) or leaves it
+# for the next power on ("next boot: ...")
+REMOTE='r=$(sed -n "s/.*root=\/dev\/mmcblk0p\([23]\).*/\1/p" /proc/cmdline); o=$((5 - r))
+e=$(fw_printenv mender_boot_part | cut -d= -f2)
+pick() { fw_setenv mender_boot_part $1 && fw_setenv mender_boot_part_hex $1 && fw_setenv upgrade_available 0; }
+f=usr/lib/python3*/site-packages/usrp_mpm/periph_manager/__init__.py
+v() { sed -n "s/^__version__ = \"\(.*\)\"/\1/p" $1/$f; }
+if [ "$(v "")" = "'$V'" ]; then [ "$e" = "$r" ] || pick $r; echo "running '$V' on p$r"; exit 0; fi
+mkdir -p /mnt/other && mount -o ro /dev/mmcblk0p$o /mnt/other && ov=$(v /mnt/other)
+umount /mnt/other 2>/dev/null
+[ "$ov" = "'$V'" ] || { echo "ERROR: '$V' on neither partition (p$r: $(v ""), p$o: $ov)"; exit 1; }
+pick $o
+# reboot in the background: a reboot in the foreground can drop the ssh session before it returns (exit 255)
+if [ @REBOOT@ = 1 ]; then echo "switching p$r -> p$o"; (sleep 2; reboot) >/dev/null 2>&1 </dev/null &
+else echo "next boot: p$o ('$V')"; fi'
+# The N3xx may still be booting (restarted through its PDU outlet): wait up to 2 minutes for its ssh
+for i in $(seq 1 24); do ssh_n3xx true 2>/dev/null && break; sleep 5; done
+out=$(ssh_n3xx "$REMOTE") || case "$out" in *switching*) ;; *) echo "$out"; exit 1 ;; esac
+echo "$out"
+case "$out" in running*|"next boot"*) exit 0 ;; esac
+# Rebooting: wait until MPM is ready on the new partition (about 2 min), then check the version again
+sleep 30
+for i in $(seq 1 60); do
+    ssh_n3xx 'journalctl -u usrp-hwd -b --no-pager | grep -q "RPC server ready"' 2>/dev/null && break
+    sleep 5
+done
+out=$(ssh_n3xx "$REMOTE") || { echo "$out"; exit 1; }
+echo "$out"
+case "$out" in running*) exit 0 ;; *) echo "ERROR: still not running $V after reboot"; exit 1 ;; esac
+"""
 # uhd_siggen waveform options (GNU Radio gr-uhd/apps/uhd_siggen_base.py)
 WAVEFORMS = ("gaussian", "uniform", "sine", "const", "2tone", "sweep")
 # Line printed by uhd_siggen once its flow graph runs, i.e. once the USRP emits
@@ -258,6 +312,42 @@ async def wait_n3xx_rfnoc(
         if round_ < rounds:
             await asyncio.sleep(pause)
     raise RuntimeError(f"{usrp}: no RFNoC graph in {rounds} rounds\n" + "\n".join(errors[-2:]))
+
+
+def n3xx_select_script(address: str, version: str, *, reboot: bool = True) -> str:
+    """
+    Shell script (``sh -c``) selecting the boot partition of the N3xx at ``address`` (management address) that holds
+    UHD ``version``. Nothing to do when the N3xx already runs it; otherwise the other partition is selected and the N3xx
+    rebooted (about 2 minutes, the script waits for its MPM) or, with ``reboot=False``, left for its next power on.
+    It prints ``running <version> on p<N>`` or ``next boot: p<N> (<version>)`` and fails when no partition holds
+    ``version``.
+    """
+    return N3XX_SELECT.replace("@ADDR@", address).replace("@VER@", version).replace("@REBOOT@", "1" if reboot else "0")
+
+
+def n3xx_uhd_for_oai(tag: str) -> str:
+    """UHD version that an N3xx must run for the OAI images of Duranta ``tag`` (``2026.w49``): 4.11.0.0 or 4.7.0.0."""
+    week = re.fullmatch(r"(\d{4})\.w(\d{2})", tag)
+    if week is None:
+        raise ValueError(f"Duranta tag YYYY.wNN expected, not {tag!r}")
+    first = re.fullmatch(r"(\d{4})\.w(\d{2})", OAI_UHD_4_11_TAG)
+    newer = tuple(map(int, week.groups())) >= tuple(map(int, first.groups()))  # type: ignore[union-attr]
+    return "4.11.0.0" if newer else N3XX_UHD_DEFAULT
+
+
+async def select_n3xx_uhd(ssh: list[str], usrp: str, version: str = N3XX_UHD_DEFAULT, *, timeout: float = 600) -> str:
+    """
+    Make the N300/N320 ``usrp`` run UHD ``version`` (by default the UHD of the servers driving it), from the host of
+    ``ssh``: its boot partition is switched and the device rebooted when it runs another version. Returns the output
+    of the script (``running <version> on p<N>``).
+    """
+    if usrp not in N3XX_USRPS:
+        raise ValueError(f"usrp must be one of {list(N3XX_USRPS)}")
+    address = re.search(r"mgmt_addr=([0-9.]+)", N3XX_USRPS[usrp])[1]  # type: ignore[index]
+    output = await _run([*ssh, n3xx_select_script(address, version)], timeout)
+    if f"running {version}" not in output:
+        raise RuntimeError(f"{usrp} does not run UHD {version}:\n{output}")
+    return output
 
 
 async def power_off_fit_node(slice_name: str, fit_number: int) -> str:
