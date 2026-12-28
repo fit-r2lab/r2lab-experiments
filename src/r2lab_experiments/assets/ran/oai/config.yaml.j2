@@ -1,4 +1,4 @@
-{# The upstream OAI configuration, with three changes. #}
+{# The upstream OAI configuration, with four changes. #}
 {# 1. CSI logging (CSI_LOGGING_ENABLED=1, set by configure_csi): the logger needs periodic SRS (and CSI-RS), which the #}
 {# upstream template does not expose: the two lines are inserted as text after the single gNBs[0] min_rxtxtime line #}
 {# (a YAML round trip would rewrite values such as mcc 001 or gNB_ID 0x1). An unexpected configuration fails the #}
@@ -10,7 +10,20 @@
 {# R2Lab N3xx are declared with their fixed management address (RJ45), their data going through an SFP+ port whose #}
 {# address the device advertises at discovery: addr set to the management address sends the CHDR traffic to the RJ45 #}
 {# ("Connection refused" when the RFNoC graph is created), mgmt_addr alone works (2026-12-22, N320). #}
+{# 4. BLER target: OAI replaced {dl,ul}_bler_target_{lower,upper} with {dl,ul}_bler_target in 2026.w52, which IFRAN #}
+{# 0.0.7 does not expose. The middle of the two thresholds (conversion used in the OAI files) is added next to them: #}
+{# each OAI version reads the names it knows and ignores the others. #}
 {% set config %}{% include 'ran/oai/oai-' ~ component.type ~ '/config.yaml.j2' %}{% endset %}
+{% set bler = namespace(config=config) %}
+{% for link in ['dl', 'ul'] if bler.config is not search('(?m)^    ' ~ link ~ '_bler_target: ') %}
+{% set lower = component.advanced_config.get(link ~ '_bler_target_lower') %}
+{% set upper = component.advanced_config.get(link ~ '_bler_target_upper') %}
+{% if lower is not none and upper is not none %}
+{% set line = '    ' ~ link ~ '_bler_target: ' ~ ((lower + upper) / 2) | round(4) %}
+{% set bler.config = bler.config | regex_replace('^(    ' ~ link ~ '_bler_target_upper: [^\n]*)$', '\\1\n' ~ line, multiline=True) %}
+{% endif %}
+{% endfor %}
+{% set config = bler.config %}
 {% set csi_env = component.extra_env_vars or {} %}
 {% if csi_env.get('CSI_LOGGING_ENABLED') | string == '1' %}
 {# Already set by the upstream template from advanced_config: kept when periodic. #}

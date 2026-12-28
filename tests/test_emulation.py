@@ -271,6 +271,10 @@ def _render_oai_config(tmp_path, advanced_config, extra_env_vars=None, derived_r
         "{% else %}\n  - serveraddr: server\n    serverport: 4043\n{% endif %}\n"
         "{% if component.advanced_config.channelmod %}\nchannelmod:\n"
         "{{ component.advanced_config.channelmod | to_nice_yaml(indent=2) | indent(2, True) }}\n{% endif %}\n"
+        "MACRLCs:\n  - num_cc: 1\n"
+        "{% for key in ['dl_bler_target_lower', 'dl_bler_target_upper', 'ul_bler_target_lower', 'ul_bler_target_upper'] %}\n"
+        "{% if component.advanced_config.get(key) is not none %}\n"
+        "    {{ key }}: {{ component.advanced_config[key] }}\n{% endif %}\n{% endfor %}\n"
         "log_config:\n  global_log_level: info\n"
         # RU section of the upstream template: sdr_addrs from the radio derivation of IFRAN
         "RUs:\n  - local_rf: yes\n"
@@ -338,6 +342,24 @@ def test_oai_config_renders_rfsimulator_as_a_list(tmp_path):
 def test_oai_config_keeps_the_default_rfsimulator_list(tmp_path):
     config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None})
     assert config["rfsimulator"] == [{"serveraddr": "server", "serverport": 4043}]
+
+
+def test_oai_config_adds_the_bler_target_of_oai_w52(tmp_path):
+    """OAI 2026.w52 reads dl/ul_bler_target, the older versions the two thresholds: both are written."""
+    thresholds = {
+        "dl_bler_target_lower": 0.15,
+        "dl_bler_target_upper": 0.35,
+        "ul_bler_target_lower": 0.05,
+        "ul_bler_target_upper": 0.15,
+    }
+    config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None, **thresholds})
+    expected = {"num_cc": 1, **thresholds, "dl_bler_target": 0.25, "ul_bler_target": 0.1}
+    assert config["MACRLCs"] == [expected]
+
+
+def test_oai_config_without_bler_thresholds_keeps_the_oai_default(tmp_path):
+    config = _render_oai_config(tmp_path, {"rfsimulator": None, "channelmod": None})
+    assert config["MACRLCs"] == [{"num_cc": 1}]
 
 
 def test_oai_config_gives_the_n3xx_only_its_management_address(tmp_path):
