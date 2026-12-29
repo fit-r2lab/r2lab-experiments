@@ -1,7 +1,16 @@
 {# OCUDU components: the upstream values, unchanged (the CSI logger environment comes from extra_env_vars), with #}
 {# the O-RAN 7.2 fronthaul resources of a gNB or DU on a Benetel RU, read by the nador ocudu-gnb and ocudu-du charts. #}
+{# With an N300/N320, the pod gets a route to its management address on the USRP VLAN. #}
 {# The OCUDU metrics are collected by the ocudu-metrics chart (metrics.ran.ran_kpis), not by a sidecar. #}
+{% if (component.get('derived_radio_config') or {}).get('radio') == 'n3xx' %}
+{# USRP N300/N320 (radio n3xx): route to the management address of the N3xx (192.168.3.0/24) through the interface of #}
+{# the pod on the R2Lab USRP VLAN (r2lab_usrp), as in the OAI values. #}
+{% set values %}{% include 'ran/ocudu/ocudu-' ~ component.type ~ '/values.yaml.j2' %}{% endset %}
+{{ values | regex_replace('^(      hostInterface: "r2lab_usrp")$', '\\1\n      routes: [{"dst": "192.168.3.0/24"}]',
+                          multiline=True) }}
+{% else %}
 {% include 'ran/ocudu/ocudu-' ~ component.type ~ '/values.yaml.j2' %}
+{% endif %}
 
 # O-RAN 7.2 fronthaul (radio fhi72): SR-IOV VFs of the node (U-plane VF, then C-plane VF) and 1G hugepages of the
 # Guaranteed pod, from the deployment model miscellaneous field (r2lab_experiments.fhi72.fhi72_miscellaneous)

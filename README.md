@@ -27,6 +27,7 @@ One gNB, and iperf tests of its UEs.
 | `notebooks/ocudu-benetel` | OCUDU gNB, O-RAN 7.2 | benetel1 |
 | `notebooks/oai-aw2s` | OAI gNB | AW2S Jaguar |
 | `notebooks/oai-n3xx` | OAI gNB on a sopnode server (`RAN_NODE`), CSI | USRP N320 or N300 (`N3XX_USRP`, 10 Gbit/s SFP+) |
+| `notebooks/ocudu-n3xx` | OCUDU gNB on a sopnode server (`RAN_NODE`), optional monitoring (`MONITORING`) and CSI (`CSI`) | USRP N320 or N300 (`N3XX_USRP`) |
 | `notebooks/oai-b210` | OAI gNB, core and Kubernetes on one R2Lab miniPC (pc01 or pc02), official OAI image, optional monitoring (no CSI) on a fit node | USRP B210 (USB 3) |
 
 ### Handover between two DUs
@@ -68,7 +69,7 @@ To look for a loss of throughput, and to test new OAI images.
 
 ### What they have in common
 
-Each notebook with monitoring (optional in `oai-b210`) has its monitoring profile (`monitoring.yaml`), the Prometheus
+Each notebook with monitoring (optional in `oai-b210` and `ocudu-n3xx`) has its monitoring profile (`monitoring.yaml`), the Prometheus
 queries of its experiments (`queries.json`) and, for the Benetel ones, the netplan of the RAN nodes (`netplan.yaml`).
 
 Every notebook deploys the network in the same numbered stages, each one an IFRAN lifecycle manager or an Ansible
@@ -142,7 +143,8 @@ miniPCs): the other miniPC stays free for its B210.
   an N300/N320, they give UHD its management address (`mgmt_addr`) and the pod a route to it on the USRP VLAN.
 - `OCUDU_CHARTS`: the OCUDU gNB and DU charts with the O-RAN 7.2 fronthaul (SR-IOV VF, 1G hugepages, VF and CPU
   placeholders replaced at start), and their templates: CSI logger SRS, and with `ru_ofh` no `ru_sdr` section, a
-  DPDK `hal` section and the SSB power (-28 dBm).
+  DPDK `hal` section and the SSB power (-28 dBm). With an N300/N320, they give the pod a route to its management
+  address on the USRP VLAN.
 - Two adjustments around `configure_ran_monitoring` of NADOR 1.1.1, which knows no CSI image for the O-RAN 7.2 OAI
   image (`name_oai_fhi72_csi_images`, before it) and renders the OCUDU radios that log CSI with its own templates
   (`use_ocudu_fhi72_files`, after it).
@@ -151,7 +153,7 @@ miniPCs): the other miniPC stays free for its B210.
   server), then reports it with NADOR's `HandoverWatch` and pings from the UE.
 
 - `r2lab_experiments.interference`: the USRPs of the interference scenario, which IFRAN does not drive (`rhubarbe`
-  on the R2Lab gateway for the N320/N300 power, also used by `oai-n3xx`, and the fit nodes,
+  on the R2Lab gateway for the N320/N300 power, also used by `oai-n3xx` and `ocudu-n3xx`, and the fit nodes,
   `uhd_siggen` noise generator on the noise server or
   the fit node, `uhd_rx_cfile` spectrum snapshots or `uhd_fft` in VNC), and the analysis of the run artifacts
   (sections, Prometheus means and time series, iperf throughput per section, emission bands of each waveform, signal
@@ -216,7 +218,7 @@ whose cells release the nodes):
 
 These cells load the code of this repository again: after a `git pull` or a `git apply`, revert the notebook to its
 version on disk (VS Code: **File: Revert File**, without saving it before), then run from one of them; the kernel
-keeps the deployment. In `oai-n3xx`, the cell `n3xx-switch` changes the USRP of the gNB (`SWITCH_TO`). The USRPs of the
+keeps the deployment. In `oai-n3xx` and `ocudu-n3xx`, the cell `n3xx-switch` changes the USRP of the gNB (`SWITCH_TO`). The USRPs of the
 interference, the noise server, the carrier and the gNB configuration of the deployment model need
 a new deployment (Run All): each IFRAN manager copies the model of the stage before it when it is created.
 

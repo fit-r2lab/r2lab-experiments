@@ -23,6 +23,7 @@ notebooks/oai-benetel
 notebooks/ocudu-benetel
 notebooks/oai-aw2s
 notebooks/oai-n3xx
+notebooks/ocudu-n3xx
 notebooks/oai-b210
 ```
 
